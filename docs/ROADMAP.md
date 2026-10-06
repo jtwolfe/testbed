@@ -1,6 +1,6 @@
 # Testbed roadmap
 
-Historical design sources were maintained separately.
+Primary design is in-repo: [`MCP-PLUGIN-DESIGN.md`](MCP-PLUGIN-DESIGN.md) (plugin/tools/milestones) and [`DESIGN.md`](DESIGN.md) (options research; §8–§9 iroh). `MCP-LANDSCAPE.md` was not provided. M1–M4 is a thin slice of those tables, not the full v1 tool surface.
 
 ## Landed (this repo)
 
@@ -9,7 +9,7 @@ Historical design sources were maintained separately.
 | **M1** | code + CI | Workspace, `tb-proto` framing, `tb-node` throwaway containers, `tb-gateway` ↔ node over iroh `tb-node/1` with mutual key pinning, `echo hi` proof (CI Docker + local Podman CLI). |
 | **M2** | docs/scripts only | `deploy/` systemd units, install script, relay/pairing stubs. No live VPS. |
 | **M3** | implemented, not deployed | 24h bearer on the gateway, fail-closed on MCP writes, loopback bind. |
-| **M4** | local node tools | Session/run/exec/fs/proc/logs/health/ports. Remote pool stub. Audit + kill file + TTL reaper. `tb_session_await_approval` stubs approved. GPU lease stubs. Artifacts: git clone into `/work` when possible, else stub. |
+| **M4** | local node tools | Session/run/exec/fs/proc/logs/health/ports + thin `tb_nodes_list` / `tb_test_run`. Remote pool stub. Audit + kill file + TTL reaper. `tb_session_await_approval` stubs approved. GPU lease stubs. Artifacts: git clone into `/work` when possible, else stub. Remaining design-table tools: [`GAPS.md`](GAPS.md). |
 
 ## Out of scope (do not pretend these work)
 

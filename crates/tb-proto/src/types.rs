@@ -203,7 +203,7 @@ pub fn default_image() -> String {
 }
 
 pub fn default_ttl() -> u64 {
-    30 * 60
+    60 * 60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +269,16 @@ pub struct SessionInfo {
     pub expires_at: DateTime<Utc>,
     pub state: String,
     pub label: Option<String>,
+    #[serde(default)]
+    pub bot_name: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub requested_scopes: Vec<String>,
+    #[serde(default)]
+    pub granted_scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

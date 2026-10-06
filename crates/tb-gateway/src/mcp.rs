@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::sessions::SessionOpen;
 use crate::Gateway;
 use tb_proto::error::ErrorBody;
 use tb_proto::{NodeRequest, NodeResponse, RunSpec};
@@ -94,12 +95,31 @@ pub struct EmptyArgs {}
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SessionOpenArgs {
     pub label: Option<String>,
+    pub bot_name: Option<String>,
+    pub project: Option<String>,
+    pub purpose: Option<String>,
+    pub requested_scopes: Option<Vec<String>>,
     pub ttl_secs: Option<u64>,
+    pub ttl_minutes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SessionArgs {
     pub session: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct SessionCloseArgs {
+    pub session: String,
+    pub teardown_runs: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct TestRunArgs {
+    pub session: String,
+    pub run_id: String,
+    pub framework: Option<String>,
+    pub cmd: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -201,7 +221,19 @@ impl TestbedMcp {
         Parameters(args): Parameters<SessionOpenArgs>,
     ) -> Result<CallToolResult, McpError> {
         let rid = Self::rid();
-        let info = self.gw.sessions.open(args.label, args.ttl_secs).await;
+        let ttl_secs = args.ttl_secs.or_else(|| args.ttl_minutes.map(|m| m * 60));
+        let info = self
+            .gw
+            .sessions
+            .open(SessionOpen {
+                label: args.label,
+                bot_name: args.bot_name,
+                project: args.project,
+                purpose: args.purpose,
+                requested_scopes: args.requested_scopes.unwrap_or_default(),
+                ttl_secs,
+            })
+            .await;
         self.gw.audit.record(
             &rid,
             "tb_session_open",
@@ -223,21 +255,107 @@ impl TestbedMcp {
         }
     }
 
-    #[tool(description = "Close a session")]
+    #[tool(description = "Close a session (default: teardown that session's runs)")]
     async fn tb_session_close(
+        &self,
+        Parameters(args): Parameters<SessionCloseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let rid = Self::rid();
+        let mut runs_removed = 0u32;
+        if args.teardown_runs.unwrap_or(true) {
+            if let Ok(NodeResponse::Ok { payload, .. }) = self
+                .gw
+                .client
+                .rpc(&NodeRequest::RunList {
+                    request_id: format!("{rid}-list"),
+                    session: args.session.clone(),
+                })
+                .await
+            {
+                if let Some(runs) = payload.get("runs").and_then(|v| v.as_array()) {
+                    for run in runs {
+                        if let Some(id) = run.get("run_id").and_then(|v| v.as_str()) {
+                            let _ = self
+                                .gw
+                                .client
+                                .rpc(&NodeRequest::RunTeardown {
+                                    request_id: format!("{rid}-td-{id}"),
+                                    session: args.session.clone(),
+                                    run_id: id.to_string(),
+                                })
+                                .await;
+                            runs_removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        match self.gw.sessions.close(&args.session, &rid).await {
+            Ok(info) => {
+                self.gw.audit.record(
+                    &rid,
+                    "tb_session_close",
+                    Some(&args.session),
+                    json!({"runs_removed": runs_removed}),
+                );
+                Self::ok_json(json!({
+                    "request_id": rid,
+                    "closed": true,
+                    "runs_removed": runs_removed,
+                    "session": info
+                }))
+            }
+            Err(e) => Self::err(e),
+        }
+    }
+
+    #[tool(description = "List the node pool (localhost real; remote pool is a stub)")]
+    async fn tb_nodes_list(
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<CallToolResult, McpError> {
         let rid = Self::rid();
-        match self.gw.sessions.close(&args.session, &rid).await {
-            Ok(info) => {
-                self.gw
-                    .audit
-                    .record(&rid, "tb_session_close", Some(&args.session), json!({}));
-                Self::ok_json(json!({ "request_id": rid, "session": info }))
-            }
-            Err(e) => Self::err(e),
+        if let Err(e) = self.require_session(&args.session, &rid).await {
+            return Self::err(e);
         }
+        self.gw
+            .audit
+            .record(&rid, "tb_nodes_list", Some(&args.session), json!({}));
+        Self::ok_json(json!({
+            "request_id": rid,
+            "nodes": [
+                {
+                    "node_id": self.gw.node_id,
+                    "label": "localhost",
+                    "endpoint_id_short": self.gw.node_id.chars().take(8).collect::<String>(),
+                    "online": true,
+                    "os": std::env::consts::OS,
+                    "cpus": None::<u32>,
+                    "mem_gb": None::<u32>,
+                    "gpu": {
+                        "model": null,
+                        "gfx": null,
+                        "vram_gb": null,
+                        "rocm_status": "unknown",
+                        "vulkan": false,
+                        "note": "GPU inventory is a stub until M7"
+                    },
+                    "tiers": ["container"],
+                    "load": null,
+                    "active_runs": null,
+                    "labels": ["localhost-iroh"]
+                },
+                {
+                    "node_id": "remote-pool",
+                    "label": "remote-pool",
+                    "online": false,
+                    "status": "stub",
+                    "note": "M5+ remote pool / desk pairing",
+                    "tiers": [],
+                    "labels": ["stub"]
+                }
+            ]
+        }))
     }
 
     #[tool(description = "Await human approval (M4 stub: always approved)")]
@@ -472,6 +590,75 @@ impl TestbedMcp {
             run_id: args.run_id,
         })
         .await
+    }
+
+    #[tool(
+        description = "Run a test framework in a run (thin: exec cmd if given; JUnit collect is a stub)"
+    )]
+    async fn tb_test_run(
+        &self,
+        Parameters(args): Parameters<TestRunArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let rid = Self::rid();
+        if let Err(e) = self.require_session(&args.session, &rid).await {
+            return Self::err(e);
+        }
+        let Some(cmd) = args.cmd.filter(|c| !c.is_empty()) else {
+            self.gw.audit.record(
+                &rid,
+                "tb_test_run",
+                Some(&args.session),
+                json!({"stub": true, "framework": args.framework}),
+            );
+            return Self::ok_json(json!({
+                "request_id": rid,
+                "status": "stub",
+                "framework": args.framework,
+                "passed": null,
+                "failed": null,
+                "skipped": null,
+                "duration_ms": 0,
+                "failures": [],
+                "report_artifact_id": null,
+                "note": "pass cmd (argv) to exec tests; JUnit glob/collect and tb_report_pr are stubs until later",
+            }));
+        };
+        match self
+            .gw
+            .client
+            .rpc(&NodeRequest::Exec {
+                request_id: rid.clone(),
+                session: args.session.clone(),
+                run_id: args.run_id,
+                argv: cmd,
+                cwd: None,
+                timeout_ms: Some(600_000),
+            })
+            .await
+        {
+            Ok(NodeResponse::Ok { payload, .. }) => {
+                let exit = payload
+                    .get("exit_code")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1);
+                Self::ok_json(json!({
+                    "request_id": rid,
+                    "framework": args.framework,
+                    "passed": if exit == 0 { 1 } else { 0 },
+                    "failed": if exit == 0 { 0 } else { 1 },
+                    "skipped": 0,
+                    "duration_ms": null,
+                    "failures": [],
+                    "report_artifact_id": null,
+                    "exit_code": exit,
+                    "stdout": payload.get("stdout"),
+                    "stderr": payload.get("stderr"),
+                    "note": "counts are exit-code only; JUnit parse is a stub",
+                }))
+            }
+            Ok(NodeResponse::Err(e)) => Self::err(e),
+            Err(e) => Self::err(ErrorBody::new("unavailable", e.to_string(), rid)),
+        }
     }
 
     #[tool(description = "Ingest git/url artifacts into /work (git attempted; url is a stub)")]

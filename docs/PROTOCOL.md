@@ -11,9 +11,11 @@
 ## MCP
 
 - Official `rmcp` Streamable HTTP at `http://127.0.0.1:8741/mcp` (loopback default).
+- Unauthenticated `GET /healthz` and `/readyz` (also `/health`).
 - Tools are prefixed `tb_`.
 - Required `session` from `tb_session_open` on every tool except `tb_info` and `tb_session_open`.
 - Errors: `{code,message,request_id}` plus `X-Request-Id` on HTTP.
+- Unauthenticated MCP POST → `401` + `WWW-Authenticate: Bearer`.
 
 ## Auth / kill / reaper
 
@@ -25,4 +27,5 @@
 
 - Rootless Podman preferred (`TB_RUNTIME=podman`). Docker is used in GHA.
 - No Docker socket in jobs. No host mounts by default.
+- Container flags: `--label tb=1` / `tb.managed=1`, `--cap-drop ALL`, `no-new-privileges`, `--pids-limit 256`.
 - Default image `alpine:3.20`. Workdir `/work`.

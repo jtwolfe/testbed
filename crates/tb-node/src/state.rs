@@ -59,6 +59,10 @@ impl NodeState {
     }
 
     async fn reap_once(&self) -> anyhow::Result<()> {
+        if self.killed() {
+            self.teardown_all().await;
+            return Ok(());
+        }
         let now = Utc::now();
         let expired: Vec<String> = {
             let runs = self.runs.lock().await;

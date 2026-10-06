@@ -9,6 +9,16 @@ use uuid::Uuid;
 use tb_proto::error::{ErrorBody, ErrorCode};
 use tb_proto::SessionInfo;
 
+#[derive(Default)]
+pub struct SessionOpen {
+    pub label: Option<String>,
+    pub bot_name: Option<String>,
+    pub project: Option<String>,
+    pub purpose: Option<String>,
+    pub requested_scopes: Vec<String>,
+    pub ttl_secs: Option<u64>,
+}
+
 pub struct SessionStore {
     ttl: Duration,
     inner: Mutex<HashMap<String, SessionInfo>>,
@@ -47,15 +57,22 @@ impl SessionStore {
             .retain(|_, s| s.expires_at > now && s.state == "open");
     }
 
-    pub async fn open(&self, label: Option<String>, ttl_secs: Option<u64>) -> SessionInfo {
+    pub async fn open(&self, args: SessionOpen) -> SessionInfo {
         let now = Utc::now();
-        let ttl = ttl_secs.unwrap_or(self.ttl.as_secs());
+        let ttl = args.ttl_secs.unwrap_or(self.ttl.as_secs());
+        let bot = args.bot_name.clone().or_else(|| args.label.clone());
         let info = SessionInfo {
             session: format!("s{}", Uuid::new_v4().simple()),
             created_at: now,
             expires_at: now + TimeDelta::seconds(ttl as i64),
             state: "open".into(),
-            label,
+            label: args.label.or_else(|| bot.clone()),
+            bot_name: bot,
+            project: args.project,
+            purpose: args.purpose,
+            requested_scopes: args.requested_scopes.clone(),
+            // Policy table is M6. MVP auto-grants `run` only; extra scopes stay requested.
+            granted_scopes: vec!["run".into()],
         };
         self.inner
             .lock()
@@ -96,7 +113,12 @@ mod tests {
     #[tokio::test]
     async fn open_and_require() {
         let s = SessionStore::new(Duration::from_secs(60));
-        let info = s.open(Some("t".into()), None).await;
+        let info = s
+            .open(SessionOpen {
+                label: Some("t".into()),
+                ..Default::default()
+            })
+            .await;
         assert!(s.get(&info.session, "r").await.is_ok());
         s.close(&info.session, "r").await.unwrap();
         assert!(s.get(&info.session, "r").await.is_err());

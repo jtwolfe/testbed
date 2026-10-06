@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use tb_gateway::sessions::SessionOpen;
 use tb_gateway::{Gateway, GatewayConfig};
 use tb_node::runtime::Engine;
 use tb_node::{Node, NodeConfig};
@@ -30,7 +31,14 @@ async fn gateway_pings_and_echoes_via_iroh() {
         NodeResponse::Err(e) => panic!("{e:?}"),
     }
 
-    let session = gw.sessions.open(Some("iroh".into()), Some(120)).await;
+    let session = gw
+        .sessions
+        .open(SessionOpen {
+            label: Some("iroh".into()),
+            ttl_secs: Some(120),
+            ..Default::default()
+        })
+        .await;
     let created = gw
         .client
         .rpc(&NodeRequest::RunCreate {

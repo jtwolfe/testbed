@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 
+use tb_gateway::sessions::SessionOpen;
 use tb_gateway::{Gateway, GatewayConfig};
 use tb_node::{Node, NodeConfig};
 use tb_proto::{NodeRequest, NodeResponse, RunSpec};
@@ -31,7 +32,14 @@ pub async fn echo_hi(state_dir: Option<PathBuf>, image: String) -> Result<String
     let node = Node::start(ncfg).await?;
     let gw = Gateway::start(GatewayConfig::in_dir(&dir)).await?;
 
-    let session = gw.sessions.open(Some("echo-hi".into()), Some(600)).await;
+    let session = gw
+        .sessions
+        .open(SessionOpen {
+            label: Some("echo-hi".into()),
+            ttl_secs: Some(600),
+            ..Default::default()
+        })
+        .await;
     let resp = gw
         .client
         .rpc(&NodeRequest::RunCreate {

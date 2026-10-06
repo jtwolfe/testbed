@@ -46,7 +46,7 @@ impl GatewayConfig {
             kill_file: state_dir.join("KILL"),
             state_dir,
             bind: "127.0.0.1:8741".parse().expect("loopback"),
-            session_ttl: Duration::from_secs(60 * 60),
+            session_ttl: Duration::from_secs(2 * 60 * 60),
         }
     }
 }
@@ -169,6 +169,8 @@ pub fn http_router(gw: Gateway) -> Result<Router> {
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/healthz", get(health))
+        .route("/readyz", get(health))
         .nest_service("/mcp", service)
         .layer(middleware::from_fn_with_state(gw.clone(), gate))
         .with_state(gw);
@@ -209,7 +211,9 @@ async fn gate(
         HeaderValue::from_str(&rid).unwrap_or_else(|_| HeaderValue::from_static("invalid")),
     );
 
-    if gw.config.kill_file.exists() && req.uri().path() != "/health" {
+    let path = req.uri().path().to_string();
+    let is_health = matches!(path.as_str(), "/health" | "/healthz" | "/readyz");
+    if gw.config.kill_file.exists() && !is_health {
         let mut resp = (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -226,7 +230,6 @@ async fn gate(
         return resp;
     }
 
-    let path = req.uri().path().to_string();
     let is_write = req.method() == http::Method::POST && path.starts_with("/mcp");
     if is_write {
         match gw
@@ -248,6 +251,8 @@ async fn gate(
                     "x-request-id",
                     HeaderValue::from_str(&rid).unwrap_or_else(|_| HeaderValue::from_static("-")),
                 );
+                resp.headers_mut()
+                    .insert("www-authenticate", HeaderValue::from_static("Bearer"));
                 return resp;
             }
         }
