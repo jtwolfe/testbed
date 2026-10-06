@@ -1,0 +1,19 @@
+[Unit]
+Description=Testbed node (iroh tb-node/1 + throwaway containers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tb
+Group=tb
+Environment=TB_STATE_DIR=/var/lib/tb/state
+Environment=TB_RUNTIME=podman
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/tb-node --state-dir /var/lib/tb/state
+Restart=on-failure
+RestartSec=5
+# No Docker socket. Rootless podman socket is the user's.
+
+[Install]
+WantedBy=multi-user.target

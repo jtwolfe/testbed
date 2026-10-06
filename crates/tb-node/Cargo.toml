@@ -1,0 +1,29 @@
+[package]
+name = "tb-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Testbed node: iroh accept + throwaway containers"
+
+[dependencies]
+tb-proto.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+hex.workspace = true
+iroh.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+which.workspace = true
+clap.workspace = true
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+base64 = "0.22"

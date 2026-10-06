@@ -1,0 +1,20 @@
+[Unit]
+Description=Testbed MCP gateway (loopback Streamable HTTP)
+After=tb-node.service
+Requires=tb-node.service
+
+[Service]
+Type=simple
+User=tb
+Group=tb
+Environment=TB_STATE_DIR=/var/lib/tb/state
+Environment=TB_BIND=127.0.0.1:8741
+Environment=RUST_LOG=info
+# M3 shortcut: 24h bearer file at $TB_STATE_DIR/bearer.json
+# Replace with harmonics grants before any non-loopback bind.
+ExecStart=/usr/local/bin/tb-gateway --state-dir /var/lib/tb/state --bind 127.0.0.1:8741
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
