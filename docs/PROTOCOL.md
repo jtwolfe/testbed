@@ -28,6 +28,6 @@
 - Rootless Podman preferred (`TB_RUNTIME=podman`). Docker is used in GHA.
 - No Docker socket in jobs. No host mounts (writable `/work` is tmpfs).
 - Container flags: `--label tb=1` / `tb.managed=1`, `--cap-drop ALL`, `no-new-privileges`, `--read-only`, `--network none` (unless a granted `net:*` scope allows egress/full), `--pids-limit 256`, `--memory 512m`, `--cpus 1`.
-- tmpfs: `/tmp` 64m (noexec), `/run` 16m, `/work` 1g (exec). Host disk watermark 85%.
+- tmpfs: `/tmp` 64m (noexec), `/run` 16m, `/work` 1g (exec). Disk watermark is the **runtime graph root** (not `/`): refuse at 85% used or <512 MiB free. CI sets `TB_DISK_WATERMARK_PCT=98`.
 - Image allow-list fail-closed (default `alpine:3.20`; `TB_ALLOWED_IMAGES` comma list).
 - Default image `alpine:3.20`. Workdir `/work`.

@@ -9,7 +9,7 @@ use tokio::sync::{watch, Mutex};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::runtime::{self, Engine, Runtime};
+use crate::runtime::{Engine, Runtime};
 use tb_proto::error::{ErrorBody, ErrorCode};
 use tb_proto::policy::{image_allowed, IsolationConfig};
 use tb_proto::{ExecResult, GpuLease, NodeRequest, NodeResponse, ProcInfo, RunInfo, RunSpec};
@@ -33,9 +33,13 @@ impl NodeState {
     }
 
     pub fn with_isolation(engine: Engine, kill_file: PathBuf, isolation: IsolationConfig) -> Self {
+        let data_dir = kill_file
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
         Self {
             engine,
-            runtime: Runtime::new(engine),
+            runtime: Runtime::with_data_dir(engine, data_dir),
             kill_file,
             isolation,
             runs: Mutex::new(HashMap::new()),
@@ -196,7 +200,7 @@ impl NodeState {
                 rid,
             ));
         }
-        if let Err(e) = runtime::check_disk_watermark(&self.isolation.limits) {
+        if let Err(e) = self.runtime.check_disk_watermark(&self.isolation.limits) {
             return Err(ErrorBody::new(ErrorCode::RESOURCE, e.to_string(), rid));
         }
         let run_id = format!("r{}", Uuid::new_v4().simple());

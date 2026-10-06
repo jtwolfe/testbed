@@ -74,8 +74,14 @@ pub fn require_real_runtime() -> Option<Engine> {
     }
 }
 
-/// Host disk used percent via POSIX `df -P`. Used for the 85% watermark.
-pub fn host_disk_used_pct(path: impl AsRef<Path>) -> Result<u8> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DfStats {
+    pub used_pct: u8,
+    pub available_kib: u64,
+}
+
+/// Disk used percent + available KiB via POSIX `df -P` on a specific path.
+pub fn disk_stats(path: impl AsRef<Path>) -> Result<DfStats> {
     let out = std::process::Command::new("df")
         .args(["-P"])
         .arg(path.as_ref())
@@ -87,38 +93,95 @@ pub fn host_disk_used_pct(path: impl AsRef<Path>) -> Result<u8> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    parse_df_pcent(&String::from_utf8_lossy(&out.stdout))
+    parse_df_stats(&String::from_utf8_lossy(&out.stdout))
 }
 
-pub fn parse_df_pcent(stdout: &str) -> Result<u8> {
+pub fn parse_df_stats(stdout: &str) -> Result<DfStats> {
     let line = stdout
         .lines()
         .filter(|l| !l.to_ascii_lowercase().contains("filesystem"))
         .find(|l| !l.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("df produced no data rows"))?;
-    let cap = line
-        .split_whitespace()
-        .nth(4)
+    let mut cols = line.split_whitespace();
+    let _fs = cols
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("df row missing filesystem: {line}"))?;
+    let _blocks = cols
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("df row missing blocks: {line}"))?;
+    let _used = cols
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("df row missing used: {line}"))?;
+    let avail = cols
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("df row missing Available column: {line}"))?;
+    let cap = cols
+        .next()
         .ok_or_else(|| anyhow::anyhow!("df row missing Capacity column: {line}"))?;
-    let n = cap
+    let available_kib = avail
+        .parse::<u64>()
+        .with_context(|| format!("parse df available {avail:?}"))?;
+    let used_pct = cap
         .trim()
         .trim_end_matches('%')
         .parse::<u8>()
         .with_context(|| format!("parse df capacity {cap:?}"))?;
-    Ok(n)
+    Ok(DfStats {
+        used_pct,
+        available_kib,
+    })
 }
 
-pub fn check_disk_watermark(limits: &IsolationLimits) -> Result<()> {
-    match host_disk_used_pct("/") {
-        Ok(used) if limits.disk_over_watermark(used) => {
-            bail!(
-                "disk watermark: {used}% used >= {}% (refuse new runs)",
-                limits.disk_watermark_pct
-            );
+pub fn parse_df_pcent(stdout: &str) -> Result<u8> {
+    Ok(parse_df_stats(stdout)?.used_pct)
+}
+
+/// Docker/Podman graph root (where container layers and volumes live).
+pub fn container_graph_root(engine: Engine) -> Option<PathBuf> {
+    let (bin, args): (&str, &[&str]) = match engine {
+        Engine::Docker => ("docker", &["info", "--format", "{{.DockerRootDir}}"]),
+        Engine::Podman => ("podman", &["info", "--format", "{{.Store.GraphRoot}}"]),
+        Engine::Mock => return None,
+    };
+    let out = std::process::Command::new(bin).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if p.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(p))
+}
+
+/// Volume to watermark: `TB_DISK_WATERMARK_PATH`, else the runtime graph root,
+/// else `fallback` (typically the node state/data dir). Never assume `/`.
+pub fn disk_watermark_path(engine: Engine, fallback: impl AsRef<Path>) -> PathBuf {
+    if let Ok(p) = std::env::var("TB_DISK_WATERMARK_PATH") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
         }
-        Ok(_) => Ok(()),
+    }
+    container_graph_root(engine).unwrap_or_else(|| fallback.as_ref().to_path_buf())
+}
+
+pub fn check_disk_watermark_at(limits: &IsolationLimits, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    match disk_stats(path) {
+        Ok(stats) => {
+            let available_bytes = stats.available_kib.saturating_mul(1024);
+            if let Some(msg) = limits.disk_refuse_reason(
+                stats.used_pct,
+                available_bytes,
+                &path.display().to_string(),
+            ) {
+                bail!("{msg}");
+            }
+            Ok(())
+        }
         Err(e) => {
-            warn!(%e, "could not measure host disk; continuing");
+            warn!(%e, path = %path.display(), "could not measure runtime disk; continuing");
             Ok(())
         }
     }
@@ -126,6 +189,7 @@ pub fn check_disk_watermark(limits: &IsolationLimits) -> Result<()> {
 
 pub struct Runtime {
     pub engine: Engine,
+    data_dir: PathBuf,
     mock: Mutex<MockWorld>,
 }
 
@@ -143,10 +207,23 @@ struct MockContainer {
 
 impl Runtime {
     pub fn new(engine: Engine) -> Self {
+        Self::with_data_dir(engine, PathBuf::from("."))
+    }
+
+    pub fn with_data_dir(engine: Engine, data_dir: PathBuf) -> Self {
         Self {
             engine,
+            data_dir,
             mock: Mutex::new(MockWorld::default()),
         }
+    }
+
+    pub fn check_disk_watermark(&self, limits: &IsolationLimits) -> Result<()> {
+        if self.engine == Engine::Mock {
+            return Ok(());
+        }
+        let path = disk_watermark_path(self.engine, &self.data_dir);
+        check_disk_watermark_at(limits, path)
     }
 
     pub async fn create_container(
@@ -168,7 +245,7 @@ impl Runtime {
             );
             return Ok(());
         }
-        check_disk_watermark(limits)?;
+        self.check_disk_watermark(limits)?;
         // No host mounts. No docker.sock. Read-only rootfs + tmpfs /work.
         let tmp_mnt = format!("/tmp:rw,noexec,nosuid,size={}", limits.tmp_tmpfs);
         let run_mnt = format!("/run:rw,nosuid,size={}", limits.run_tmpfs);
@@ -726,5 +803,21 @@ mod tests {
         let out = "Filesystem     1024-blocks     Used Available Capacity Mounted on\n\
                    /dev/sda1         1000000   850000    150000      85% /\n";
         assert_eq!(parse_df_pcent(out).unwrap(), 85);
+        let s = parse_df_stats(out).unwrap();
+        assert_eq!(s.used_pct, 85);
+        assert_eq!(s.available_kib, 150_000);
+    }
+
+    #[test]
+    fn watermark_path_uses_fallback_when_no_runtime() {
+        if std::env::var("TB_DISK_WATERMARK_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_some()
+        {
+            return;
+        }
+        let p = disk_watermark_path(Engine::Mock, Path::new("/tmp/tb-state"));
+        assert_eq!(p, PathBuf::from("/tmp/tb-state"));
     }
 }

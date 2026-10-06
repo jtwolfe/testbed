@@ -9,6 +9,10 @@ env:
   CARGO_TERM_COLOR: always
   TB_RUNTIME: docker
   TB_REQUIRE_CONTAINERS: "1"
+  # Production default is 85% on the container graph root. GHA ubuntu-latest
+  # often sits ~87% used on that same volume; keep a high % so echo-hi can run,
+  # while TB_DISK_MIN_FREE_MB (default 512) still refuses a truly full disk.
+  TB_DISK_WATERMARK_PCT: "98"
 
 jobs:
   test:

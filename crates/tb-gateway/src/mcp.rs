@@ -255,6 +255,8 @@ impl TestbedMcp {
                 "work_tmpfs": limits.work_tmpfs,
                 "tmp_tmpfs": limits.tmp_tmpfs,
                 "disk_watermark_pct": limits.disk_watermark_pct,
+                "disk_min_free_mb": limits.disk_min_free_bytes / (1024 * 1024),
+                "disk_watermark_path": "TB_DISK_WATERMARK_PATH or container graph root or state dir",
                 "allowed_images": allowed_images_from_env(),
             },
             "session_ttl_secs": self.gw.config.session_ttl.as_secs(),

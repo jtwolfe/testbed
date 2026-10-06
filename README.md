@@ -51,7 +51,7 @@ Remote pool is a stub in `tb_info`. GPU lease is a stub ([docs/GPU.md](docs/GPU.
 
 Rootless Podman preferred (`TB_RUNTIME=podman`; Docker OK in CI). No Docker socket in jobs. No host mounts.
 
-Defaults (enforced): **read-only rootfs**, tmpfs `/work` (1g, writable) + `/tmp` + `/run`, **network none**, pids 256, memory 512m, 1 CPU, host disk refuse at 85%, image allow-list (`alpine:3.20` unless `TB_ALLOWED_IMAGES` is set). Egress requires a granted `net:egress` or `net:full` scope — sessions only get scopes the policy granted (`run` is auto-granted; approvals refuse by default).
+Defaults (enforced): **read-only rootfs**, tmpfs `/work` (1g, writable) + `/tmp` + `/run`, **network none**, pids 256, memory 512m, 1 CPU, runtime-volume disk refuse at 85% or <512 MiB free, image allow-list (`alpine:3.20` unless `TB_ALLOWED_IMAGES` is set). Egress requires a granted `net:egress` or `net:full` scope — sessions only get scopes the policy granted (`run` is auto-granted; approvals refuse by default).
 
 ## Docs
 

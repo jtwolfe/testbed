@@ -17,6 +17,8 @@ pub const DEFAULT_WORK_TMPFS: &str = "1g";
 pub const DEFAULT_TMP_TMPFS: &str = "64m";
 pub const DEFAULT_RUN_TMPFS: &str = "16m";
 pub const DEFAULT_DISK_WATERMARK_PCT: u8 = 85;
+/// Refuse new runs when the runtime volume has less than this much free space.
+pub const DEFAULT_DISK_MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_IMAGE: &str = "alpine:3.20";
 
 pub const SCOPE_RUN: &str = "run";
@@ -184,6 +186,7 @@ pub struct IsolationLimits {
     pub tmp_tmpfs: String,
     pub run_tmpfs: String,
     pub disk_watermark_pct: u8,
+    pub disk_min_free_bytes: u64,
 }
 
 impl Default for IsolationLimits {
@@ -196,6 +199,7 @@ impl Default for IsolationLimits {
             tmp_tmpfs: DEFAULT_TMP_TMPFS.into(),
             run_tmpfs: DEFAULT_RUN_TMPFS.into(),
             disk_watermark_pct: DEFAULT_DISK_WATERMARK_PCT,
+            disk_min_free_bytes: DEFAULT_DISK_MIN_FREE_BYTES,
         }
     }
 }
@@ -233,11 +237,41 @@ impl IsolationLimits {
                 lim.disk_watermark_pct = n;
             }
         }
+        if let Ok(v) = std::env::var("TB_DISK_MIN_FREE_MB") {
+            if let Ok(n) = v.parse::<u64>() {
+                lim.disk_min_free_bytes = n.saturating_mul(1024 * 1024);
+            }
+        }
         lim
     }
 
     pub fn disk_over_watermark(&self, used_pct: u8) -> bool {
         used_pct >= self.disk_watermark_pct
+    }
+
+    /// Refuse when the runtime volume is over the % watermark **or** below the
+    /// free-space floor (the floor is what makes the check meaningful on a
+    /// pre-filled CI disk that already sits above 85%).
+    pub fn disk_refuse_reason(
+        &self,
+        used_pct: u8,
+        available_bytes: u64,
+        path: &str,
+    ) -> Option<String> {
+        if available_bytes < self.disk_min_free_bytes {
+            return Some(format!(
+                "disk watermark: {path} has {} MiB free < {} MiB minimum (refuse new runs)",
+                available_bytes / (1024 * 1024),
+                self.disk_min_free_bytes / (1024 * 1024)
+            ));
+        }
+        if self.disk_over_watermark(used_pct) {
+            return Some(format!(
+                "disk watermark: {path} {used_pct}% used >= {}% (refuse new runs)",
+                self.disk_watermark_pct
+            ));
+        }
+        None
     }
 }
 
@@ -363,5 +397,24 @@ mod tests {
         assert!(!lim.disk_over_watermark(84));
         assert!(lim.disk_over_watermark(85));
         assert!(lim.disk_over_watermark(99));
+        // Plenty of free space but over the production 85% default → refuse.
+        assert!(lim
+            .disk_refuse_reason(87, 3 * 1024 * 1024 * 1024, "/var/lib/docker")
+            .is_some());
+        // Same usage with a CI-style 98% watermark still has a free-space floor.
+        let ci = IsolationLimits {
+            disk_watermark_pct: 98,
+            ..IsolationLimits::default()
+        };
+        assert!(ci
+            .disk_refuse_reason(87, 3 * 1024 * 1024 * 1024, "/var/lib/docker")
+            .is_none());
+        assert!(ci
+            .disk_refuse_reason(50, 200 * 1024 * 1024, "/var/lib/docker")
+            .unwrap()
+            .contains("minimum"));
+        assert!(ci
+            .disk_refuse_reason(99, 3 * 1024 * 1024 * 1024, "/var/lib/docker")
+            .is_some());
     }
 }
