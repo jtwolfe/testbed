@@ -29,6 +29,7 @@ use crate::auth::Bearer;
 use crate::client::NodeClient;
 use crate::mcp::TestbedMcp;
 use crate::sessions::SessionStore;
+use tb_proto::policy::{idle_ttl_from_env, session_ttl_from_env};
 use tb_proto::{alpn, Identity, NodeRequest};
 
 #[derive(Clone, Debug)]
@@ -37,6 +38,7 @@ pub struct GatewayConfig {
     pub kill_file: PathBuf,
     pub bind: SocketAddr,
     pub session_ttl: Duration,
+    pub idle_ttl: Duration,
 }
 
 impl GatewayConfig {
@@ -46,7 +48,8 @@ impl GatewayConfig {
             kill_file: state_dir.join("KILL"),
             state_dir,
             bind: "127.0.0.1:8741".parse().expect("loopback"),
-            session_ttl: Duration::from_secs(2 * 60 * 60),
+            session_ttl: Duration::from_secs(session_ttl_from_env()),
+            idle_ttl: Duration::from_secs(idle_ttl_from_env()),
         }
     }
 }
@@ -94,7 +97,7 @@ impl Gateway {
         info!(?ping, "iroh ping ok");
 
         let bearer = Bearer::load_or_create(&config.state_dir)?;
-        let sessions = Arc::new(SessionStore::new(config.session_ttl));
+        let sessions = Arc::new(SessionStore::with_idle(config.session_ttl, config.idle_ttl));
         let audit = Arc::new(AuditLog::open(config.state_dir.join("audit.jsonl"))?);
         let (shutdown, rx) = watch::channel(false);
         sessions.spawn_reaper(Duration::from_secs(5), rx);

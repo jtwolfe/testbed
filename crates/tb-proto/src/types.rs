@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ErrorBody;
+use crate::policy::{idle_ttl_from_env, NetworkMode, DEFAULT_IMAGE};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -33,6 +34,10 @@ pub enum NodeRequest {
         request_id: String,
         session: String,
         run_id: String,
+    },
+    Cleanup {
+        request_id: String,
+        session: String,
     },
     Exec {
         request_id: String,
@@ -107,6 +112,7 @@ impl NodeRequest {
             | Self::RunList { request_id, .. }
             | Self::RunExtend { request_id, .. }
             | Self::RunTeardown { request_id, .. }
+            | Self::Cleanup { request_id, .. }
             | Self::Exec { request_id, .. }
             | Self::FsRead { request_id, .. }
             | Self::FsWrite { request_id, .. }
@@ -128,6 +134,7 @@ impl NodeRequest {
             | Self::RunList { session, .. }
             | Self::RunExtend { session, .. }
             | Self::RunTeardown { session, .. }
+            | Self::Cleanup { session, .. }
             | Self::Exec { session, .. }
             | Self::FsRead { session, .. }
             | Self::FsWrite { session, .. }
@@ -184,6 +191,9 @@ pub struct RunSpec {
     pub work_url: Option<String>,
     #[serde(default)]
     pub gpu: bool,
+    /// Default `none`. Egress/full require a granted `net:*` scope.
+    #[serde(default)]
+    pub network: NetworkMode,
 }
 
 impl Default for RunSpec {
@@ -194,12 +204,13 @@ impl Default for RunSpec {
             work_git: None,
             work_url: None,
             gpu: false,
+            network: NetworkMode::None,
         }
     }
 }
 
 pub fn default_image() -> String {
-    "alpine:3.20".into()
+    DEFAULT_IMAGE.into()
 }
 
 pub fn default_ttl() -> u64 {
@@ -217,6 +228,8 @@ pub struct RunInfo {
     pub expires_at: DateTime<Utc>,
     pub gpu_lease: GpuLease,
     pub artifact: ArtifactStatus,
+    #[serde(default)]
+    pub network: NetworkMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +292,24 @@ pub struct SessionInfo {
     pub requested_scopes: Vec<String>,
     #[serde(default)]
     pub granted_scopes: Vec<String>,
+    #[serde(default)]
+    pub pending_scopes: Vec<String>,
+    #[serde(default)]
+    pub denied_scopes: Vec<String>,
+    #[serde(default = "Utc::now")]
+    pub last_used_at: DateTime<Utc>,
+    #[serde(default = "default_idle_ttl_secs")]
+    pub idle_ttl_secs: u64,
+}
+
+fn default_idle_ttl_secs() -> u64 {
+    idle_ttl_from_env()
+}
+
+impl SessionInfo {
+    pub fn idle_deadline(&self) -> DateTime<Utc> {
+        self.last_used_at + chrono::TimeDelta::seconds(self.idle_ttl_secs as i64)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

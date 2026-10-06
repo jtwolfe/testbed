@@ -37,6 +37,10 @@ Authorization: Bearer <token>
 
 Then: `tb_info` → `tb_session_open` → `tb_run_create` → `tb_exec` `{argv:["echo","hi"]}`.
 
+Isolation defaults (also in `tb_info`): read-only rootfs, writable `/work` tmpfs, `--network none`, image allow-list (`alpine:3.20`), pids/memory/cpu caps, 85% disk watermark, 30 min session idle. Override with `TB_ALLOWED_IMAGES`, `TB_IDLE_TTL_SECS`, `TB_DISK_WATERMARK_PCT`, `TB_PIDS_LIMIT`, `TB_MEMORY`, `TB_CPUS`.
+
+`tb_run_create` `{network:"egress"}` is denied unless the session was granted `net:egress` (approvals refuse by default). `tb_cleanup` tears down the session's runs.
+
 ## Kill switch
 
 ```bash

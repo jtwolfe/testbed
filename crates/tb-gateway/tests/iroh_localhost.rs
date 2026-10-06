@@ -56,7 +56,7 @@ async fn gateway_pings_and_echoes_via_iroh() {
         .client
         .rpc(&NodeRequest::Exec {
             request_id: "t-exec".into(),
-            session: session.session,
+            session: session.session.clone(),
             run_id,
             argv: vec!["echo".into(), "hi".into()],
             cwd: None,
@@ -69,6 +69,37 @@ async fn gateway_pings_and_echoes_via_iroh() {
             assert_eq!(payload["stdout"].as_str().unwrap().trim(), "hi");
         }
         NodeResponse::Err(e) => panic!("{e:?}"),
+    }
+
+    let cleaned = gw
+        .client
+        .rpc(&NodeRequest::Cleanup {
+            request_id: "t-cleanup".into(),
+            session: session.session.clone(),
+        })
+        .await
+        .expect("cleanup");
+    match cleaned {
+        NodeResponse::Ok { payload, .. } => {
+            assert_eq!(payload["runs_removed"].as_u64().unwrap(), 1);
+        }
+        NodeResponse::Err(e) => panic!("{e:?}"),
+    }
+    let denied = gw
+        .client
+        .rpc(&NodeRequest::RunCreate {
+            request_id: "t-deny-image".into(),
+            session: session.session,
+            spec: RunSpec {
+                image: "not-allowlisted.example/evil:latest".into(),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("deny image");
+    match denied {
+        NodeResponse::Err(e) => assert_eq!(e.code, "forbidden"),
+        NodeResponse::Ok { payload, .. } => panic!("allow-list should fail closed: {payload}"),
     }
 
     gw.shutdown().await;

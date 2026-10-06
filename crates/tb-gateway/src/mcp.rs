@@ -9,7 +9,10 @@ use uuid::Uuid;
 
 use crate::sessions::SessionOpen;
 use crate::Gateway;
-use tb_proto::error::ErrorBody;
+use tb_proto::error::{ErrorBody, ErrorCode};
+use tb_proto::policy::{
+    allowed_images_from_env, await_approval_decision, image_allowed, IsolationLimits, NetworkMode,
+};
 use tb_proto::{NodeRequest, NodeResponse, RunSpec};
 
 #[derive(Clone)]
@@ -39,8 +42,29 @@ impl TestbedMcp {
         Ok(CallToolResult::error(vec![Content::text(body)]))
     }
 
-    async fn require_session(&self, session: &str, rid: &str) -> Result<(), ErrorBody> {
-        self.gw.sessions.get(session, rid).await.map(|_| ())
+    async fn require_session(
+        &self,
+        session: &str,
+        rid: &str,
+    ) -> Result<tb_proto::SessionInfo, ErrorBody> {
+        self.gw.sessions.get(session, rid).await
+    }
+
+    fn deny(
+        &self,
+        rid: &str,
+        tool: &str,
+        session: Option<&str>,
+        reason: &str,
+        extra: Value,
+    ) -> Result<CallToolResult, McpError> {
+        self.gw.audit.record(
+            rid,
+            tool,
+            session,
+            json!({"denied": true, "reason": reason, "detail": extra}),
+        );
+        Self::err(ErrorBody::new(ErrorCode::FORBIDDEN, reason, rid))
     }
 
     async fn rpc(&self, req: NodeRequest) -> Result<CallToolResult, McpError> {
@@ -76,6 +100,7 @@ fn req_op_name(req: &NodeRequest) -> &'static str {
         NodeRequest::RunList { .. } => "tb_run_list",
         NodeRequest::RunExtend { .. } => "tb_run_extend",
         NodeRequest::RunTeardown { .. } => "tb_run_teardown",
+        NodeRequest::Cleanup { .. } => "tb_cleanup",
         NodeRequest::Exec { .. } => "tb_exec",
         NodeRequest::FsRead { .. } => "tb_fs_read",
         NodeRequest::FsWrite { .. } => "tb_fs_write",
@@ -130,6 +155,15 @@ pub struct RunCreateArgs {
     pub work_git: Option<String>,
     pub work_url: Option<String>,
     pub gpu: Option<bool>,
+    /// `none` (default) | `egress` | `full`. Egress/full need a granted net scope.
+    pub network: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct CleanupArgs {
+    pub session: String,
+    /// `session` (default) or `mine` — both tear down this session's runs in MVP.
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -198,6 +232,7 @@ impl TestbedMcp {
     async fn tb_info(&self) -> Result<CallToolResult, McpError> {
         let rid = Self::rid();
         self.gw.audit.record(&rid, "tb_info", None, json!({}));
+        let limits = IsolationLimits::from_env();
         Self::ok_json(json!({
             "request_id": rid,
             "name": "testbed",
@@ -210,6 +245,20 @@ impl TestbedMcp {
                 {"id": "remote-pool", "kind": "pool", "status": "stub", "note": "M5+"}
             ],
             "auth": {"kind": "bearer-24h", "expired": self.gw.bearer.expired()},
+            "isolation": {
+                "read_only_rootfs": true,
+                "writable": ["/work", "/tmp", "/run"],
+                "network_default": "none",
+                "pids_limit": limits.pids,
+                "memory": limits.memory,
+                "cpus": limits.cpus,
+                "work_tmpfs": limits.work_tmpfs,
+                "tmp_tmpfs": limits.tmp_tmpfs,
+                "disk_watermark_pct": limits.disk_watermark_pct,
+                "allowed_images": allowed_images_from_env(),
+            },
+            "session_ttl_secs": self.gw.config.session_ttl.as_secs(),
+            "idle_ttl_secs": self.gw.config.idle_ttl.as_secs(),
         }))
     }
 
@@ -238,8 +287,21 @@ impl TestbedMcp {
             &rid,
             "tb_session_open",
             Some(&info.session),
-            json!({"ok": true}),
+            json!({
+                "ok": true,
+                "granted_scopes": info.granted_scopes,
+                "pending_scopes": info.pending_scopes,
+                "denied_scopes": info.denied_scopes,
+            }),
         );
+        for scope in &info.denied_scopes {
+            self.gw.audit.record(
+                &rid,
+                "tb_session_open",
+                Some(&info.session),
+                json!({"denied": true, "scope": scope, "phase": "session_open"}),
+            );
+        }
         Self::ok_json(json!({ "request_id": rid, "session": info }))
     }
 
@@ -250,7 +312,11 @@ impl TestbedMcp {
     ) -> Result<CallToolResult, McpError> {
         let rid = Self::rid();
         match self.gw.sessions.get(&args.session, &rid).await {
-            Ok(info) => Self::ok_json(json!({ "request_id": rid, "session": info })),
+            Ok(info) => Self::ok_json(json!({
+                "request_id": rid,
+                "session": info,
+                "idle_expires_at": info.idle_deadline(),
+            })),
             Err(e) => Self::err(e),
         }
     }
@@ -358,20 +424,36 @@ impl TestbedMcp {
         }))
     }
 
-    #[tool(description = "Await human approval (M4 stub: always approved)")]
+    #[tool(description = "Await human approval (refuses by default; no auto-approve)")]
     async fn tb_session_await_approval(
         &self,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<CallToolResult, McpError> {
         let rid = Self::rid();
-        if let Err(e) = self.require_session(&args.session, &rid).await {
-            return Self::err(e);
-        }
+        let info = match self.require_session(&args.session, &rid).await {
+            Ok(s) => s,
+            Err(e) => return Self::err(e),
+        };
+        let state = await_approval_decision();
+        self.gw.audit.record(
+            &rid,
+            "tb_session_await_approval",
+            Some(&args.session),
+            json!({
+                "denied": true,
+                "reason": "refuse_by_default",
+                "state": state,
+                "pending_scopes": info.pending_scopes,
+            }),
+        );
         Self::ok_json(json!({
             "request_id": rid,
             "session": args.session,
-            "status": "approved",
-            "stub": true,
+            "status": "denied",
+            "state": state,
+            "reason": "approvals refuse by default; no auto-approve path in this build",
+            "granted_scopes": info.granted_scopes,
+            "pending_scopes": info.pending_scopes,
         }))
     }
 
@@ -380,6 +462,11 @@ impl TestbedMcp {
         &self,
         Parameters(args): Parameters<RunCreateArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let rid = Self::rid();
+        let session = match self.require_session(&args.session, &rid).await {
+            Ok(s) => s,
+            Err(e) => return Self::err(e),
+        };
         let mut spec = RunSpec::default();
         if let Some(i) = args.image {
             spec.image = i;
@@ -390,8 +477,51 @@ impl TestbedMcp {
         spec.work_git = args.work_git;
         spec.work_url = args.work_url;
         spec.gpu = args.gpu.unwrap_or(false);
+        if let Some(net) = args.network.as_deref() {
+            match NetworkMode::parse(net) {
+                Ok(m) => spec.network = m,
+                Err(e) => {
+                    return Self::err(ErrorBody::new(ErrorCode::INVALID, e, rid));
+                }
+            }
+        }
+        let allow = allowed_images_from_env();
+        if !image_allowed(&spec.image, &allow) {
+            return self.deny(
+                &rid,
+                "tb_run_create",
+                Some(&args.session),
+                &format!(
+                    "image '{}' is not on the allow-list (fail-closed)",
+                    spec.image
+                ),
+                json!({"image": spec.image}),
+            );
+        }
+        if !spec.network.allowed_by(&session.granted_scopes) {
+            let need = spec.network.required_scope().unwrap_or("net:*");
+            return self.deny(
+                &rid,
+                "tb_run_create",
+                Some(&args.session),
+                &format!(
+                    "network '{}' requires granted scope {need} (session has {:?})",
+                    spec.network, session.granted_scopes
+                ),
+                json!({"network": spec.network.as_str(), "scope": need}),
+            );
+        }
+        if spec.gpu && !session.granted_scopes.iter().any(|s| s == "gpu") {
+            return self.deny(
+                &rid,
+                "tb_run_create",
+                Some(&args.session),
+                "gpu:true requires granted scope gpu",
+                json!({"scope": "gpu"}),
+            );
+        }
         self.rpc(NodeRequest::RunCreate {
-            request_id: Self::rid(),
+            request_id: rid,
             session: args.session,
             spec,
         })
@@ -433,6 +563,30 @@ impl TestbedMcp {
             session: args.session,
             run_id: args.run_id,
             ttl_secs: args.ttl_secs,
+        })
+        .await
+    }
+
+    #[tool(description = "Tear down all runs for this session (design tb_cleanup)")]
+    async fn tb_cleanup(
+        &self,
+        Parameters(args): Parameters<CleanupArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let rid = Self::rid();
+        if let Err(e) = self.require_session(&args.session, &rid).await {
+            return Self::err(e);
+        }
+        let scope = args.scope.as_deref().unwrap_or("session");
+        if !matches!(scope, "session" | "mine") {
+            return Self::err(ErrorBody::new(
+                ErrorCode::INVALID,
+                "scope must be session or mine",
+                rid,
+            ));
+        }
+        self.rpc(NodeRequest::Cleanup {
+            request_id: rid,
+            session: args.session,
         })
         .await
     }
@@ -695,7 +849,7 @@ impl ServerHandler for TestbedMcp {
                 website_url: None,
             },
             instructions: Some(
-                "Desktop testbed MCP. Call tb_info, then tb_session_open. Every other tool requires session. Local node over iroh ALPN tb-node/1. Remote pool is a stub."
+                "Desktop testbed MCP. Call tb_info, then tb_session_open. Every other tool requires session. Runs are isolated (read-only rootfs, network none, image allow-list). Approvals refuse by default. Local node over iroh ALPN tb-node/1. Remote pool is a stub."
                     .into(),
             ),
         }

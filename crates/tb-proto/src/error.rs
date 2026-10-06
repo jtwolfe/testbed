@@ -44,4 +44,5 @@ pub mod ErrorCode {
     pub const PIN_MISMATCH: &str = "pin_mismatch";
     pub const RUNTIME: &str = "runtime";
     pub const STUB: &str = "stub";
+    pub const RESOURCE: &str = "resource";
 }

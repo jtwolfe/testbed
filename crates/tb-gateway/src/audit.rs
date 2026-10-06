@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -9,16 +9,19 @@ use serde_json::json;
 
 pub struct AuditLog {
     file: Mutex<File>,
+    pub path: PathBuf,
 }
 
 impl AuditLog {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        if let Some(dir) = path.as_ref().parent() {
+        let path = path.as_ref().to_path_buf();
+        if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             file: Mutex::new(file),
+            path,
         })
     }
 

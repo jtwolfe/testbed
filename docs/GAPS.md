@@ -6,13 +6,14 @@ This document records the limitations of the prototype.
 
 ## Tools
 
-- **Present:** `tb_info`, `tb_session_open` / `status` / `close` (close can teardown runs), `tb_session_await_approval` (**always approved**), `tb_nodes_list` (localhost + remote-pool stub), `tb_run_*`, `tb_exec`, `tb_fs_read`/`write`/`list`, `tb_proc_start`/`list`/`stop`, `tb_logs_read` (tail, **no follow/cursor**), `tb_health` (container running?), `tb_port_list` (usually empty), `tb_artifact_ingest` (git clone on `tb_run_create` if `work_git`; url/chunks **stub**), `tb_test_run` (exec `cmd` if given; JUnit/counts **stub**).
-- **M4 design table, not built (later / stub):** `tb_node_info`, `tb_run_snapshot`, `tb_exec_async` / `tb_job_status`, PTY suite, `tb_fs_patch`/`delete`/`move`/`search`, `tb_proc_signal`, compose, `tb_logs_subscribe`, `tb_port_publish`, `tb_http`, `tb_health_wait`, `tb_port_expose_public`, GPU lease/queue tools, screenshots/GUI, `tb_artifact_fetch`/`upload_*`/`collect`/`get`, `tb_report_pr`, `tb_cleanup`, all `tb_admin_*`.
+- **Present:** `tb_info`, `tb_session_open` / `status` / `close` (close can teardown runs), `tb_session_await_approval` (**refuses by default**; no auto-approve), `tb_nodes_list` (localhost + remote-pool stub), `tb_run_*`, `tb_exec`, `tb_fs_read`/`write`/`list`, `tb_proc_start`/`list`/`stop`, `tb_logs_read` (tail, **no follow/cursor**), `tb_health` (container running?), `tb_port_list` (usually empty), `tb_artifact_ingest` (git clone on `tb_run_create` if `work_git`; url/chunks **stub**), `tb_test_run` (exec `cmd` if given; JUnit/counts **stub**), `tb_cleanup` (tears down the session's runs; GPU leases still stub so `leases_released=0`).
+- **M4 design table, not built (later / stub):** `tb_node_info`, `tb_run_snapshot`, `tb_exec_async` / `tb_job_status`, PTY suite, `tb_fs_patch`/`delete`/`move`/`search`, `tb_proc_signal`, compose, `tb_logs_subscribe`, `tb_port_publish`, `tb_http`, `tb_health_wait`, `tb_port_expose_public`, GPU lease/queue tools, screenshots/GUI, `tb_artifact_fetch`/`upload_*`/`collect`/`get`, `tb_report_pr`, all `tb_admin_*`.
 - No MCP resources (`testbed://instructions|policy|nodes`) or `testbed_quickstart` prompt. No `readOnlyHint` / `destructiveHint` annotations.
 
 ## Session / policy
 
-- `tb_session_open` accepts `bot_name`, `project`, `purpose`, `requested_scopes`, `ttl_*` and stores them. **Always grants `["run"]`.** No policy table, no pending scopes, no node pinning, no idle-30m expiry, no token-family bind. `bot_name` is self-reported and unused for auth.
+- **Closed (this slice):** `tb_session_open` evaluates requested scopes. A session **only receives granted scopes** (`run` is auto-granted). Elevated known scopes (`net:egress`, `net:full`, `gpu`, …) stay **pending**. `host` / `admin` / unknown scopes are **denied** and written to the audit JSONL. Tools that need a scope (`network=egress|full`, `gpu:true`) fail closed if it is not granted. Idle timeout **30 min** (override `TB_IDLE_TTL_SECS`) plus absolute TTL (default 2 h). `tb_session_await_approval` **always denies** (no auto-approve; no admin approval path yet).
+- Per-client policies and interactive approvals are outside this prototype. Client labels are self-reported.
 - Session ids are `s{uuid}`, not `ses_…`.
 
 ## Auth / HTTP
@@ -28,14 +29,14 @@ This document records the limitations of the prototype.
 
 ## Isolation / GPU / lifecycle
 
-- Throwaway containers: labels `tb=1`/`tb.managed=1`, `--cap-drop ALL`, `no-new-privileges`, `--pids-limit 256`, 512m/1 CPU. No host mounts, no docker.sock.
-- **Not applied:** read-only rootfs + tmpfs, network `none|egress|full`, image/git allow-lists, SSRF guard, disk watermark, nightly prune.
+- **Closed (this slice):** throwaway containers with labels `tb=1`/`tb.managed=1`, `--cap-drop ALL`, `no-new-privileges`, **read-only rootfs**, tmpfs `/tmp` + `/run` + writable `/work` (no host mounts, no docker.sock). **Network default `none`**; `egress`/`full` only when a granted `net:*` scope allows it (LAN-block nftables for egress is still later). **Image allow-list** fail-closed (`alpine:3.20` default; `TB_ALLOWED_IMAGES` replaces the list). Enforced watermarks/limits: **pids 256**, **memory 512m**, **cpus 1**, `/work` tmpfs **1g**, `/tmp` tmpfs **64m**, host disk refuse at **85%** (`TB_DISK_WATERMARK_PCT` / `TB_PIDS_LIMIT` / `TB_MEMORY` / `TB_CPUS` / `TB_WORK_TMPFS`).
+- **Still later:** git URL allow-list, SSRF guard, nightly prune, byte accounting on cleanup, digest-pinned GHCR images.
 - GPU access is not implemented. Lease fields are placeholders.
-- Default run TTL 1 h, session TTL 2 h, reaper ~5 s (design said 60 s). Kill file: gateway `/mcp` → 503; node refuses work and tears down runs.
-- Audit is append-only **JSONL** (no SQLite, no hash chain, no `tb_admin_audit`).
+- Default run TTL 1 h, session TTL 2 h, idle 30 min, reaper ~5 s (design said 60 s). Kill file: gateway `/mcp` → 503; node refuses work and tears down runs.
+- Audit is append-only **JSONL** (no SQLite, no hash chain, no `tb_admin_audit`). Scope denials are recorded.
 
 ## Deploy / CI / reuse
 
 - `deploy/` systemd + pairing/relay stubs. **Not deployed.** No live VPS, DNS, or desk enrolment.
-- CI: `cargo fmt`, `clippy -D warnings`, `cargo test` (real Docker `alpine:3.20`), documented `echo-hi`. Design M4 hello-world (fetch PR SHA → `cargo test` → JUnit → PR comment) is **not** an automated gate.
+- CI: `cargo fmt`, `clippy -D warnings`, `cargo test` (real Docker `alpine:3.20`), documented `echo-hi`, plus isolation tests (no-network + no-rootfs-write). Isolation tests skip-or-fail if the runner has no container runtime (`TB_REQUIRE_CONTAINERS=1` fails closed). Design M4 hello-world (fetch PR SHA → `cargo test` → JUnit → PR comment) is **not** an automated gate.
 - `dialtone-core` is **not** a git dep; identity/frame patterns were copied so CI needs no private token.
