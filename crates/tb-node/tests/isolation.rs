@@ -30,7 +30,9 @@ async fn sandbox_denies_network_and_rootfs_write() {
         ttl_secs: 120,
         ..Default::default()
     };
-    let limits = IsolationLimits::default();
+    // Honor TB_DISK_WATERMARK_PCT / TB_DISK_MIN_FREE_MB (CI sets 98% so GHA's
+    // pre-filled graph root does not skip the real-container proof).
+    let limits = IsolationLimits::from_env();
     rt.create_container(&name, &spec, &limits)
         .await
         .expect("create isolated alpine container (pull alpine:3.20 in CI)");
