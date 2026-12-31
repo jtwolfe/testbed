@@ -105,3 +105,42 @@ async fn gateway_pings_and_echoes_via_iroh() {
     gw.shutdown().await;
     node.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn loopback_and_bearer_gate_all_mcp_methods() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = NodeConfig::in_dir(dir.path());
+    cfg.engine = Some(Engine::Mock);
+    let node = Node::start(cfg).await.unwrap();
+    let gw = Gateway::start(GatewayConfig::in_dir(dir.path()))
+        .await
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(dir.path().join("bearer.json")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+    assert!(gw
+        .clone()
+        .start_http("0.0.0.0:0".parse().unwrap())
+        .await
+        .is_err());
+    let handle = gw.start_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{}/mcp", handle.local);
+    for method in [
+        reqwest::Method::GET,
+        reqwest::Method::POST,
+        reqwest::Method::DELETE,
+    ] {
+        assert_eq!(
+            client.request(method, &url).send().await.unwrap().status(),
+            401
+        );
+    }
+    std::fs::write(dir.path().join("KILL"), "").unwrap();
+    assert_eq!(client.post(url).send().await.unwrap().status(), 503);
+    handle.shutdown().await.unwrap();
+    node.shutdown().await.unwrap();
+}

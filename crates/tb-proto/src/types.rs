@@ -126,6 +126,28 @@ impl NodeRequest {
         }
     }
 
+    pub fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::Ping { .. }
+            | Self::RunList { .. }
+            | Self::RunCreate { .. }
+            | Self::Cleanup { .. } => None,
+            Self::RunStatus { run_id, .. }
+            | Self::RunExtend { run_id, .. }
+            | Self::RunTeardown { run_id, .. }
+            | Self::Exec { run_id, .. }
+            | Self::FsRead { run_id, .. }
+            | Self::FsWrite { run_id, .. }
+            | Self::FsList { run_id, .. }
+            | Self::ProcStart { run_id, .. }
+            | Self::ProcList { run_id, .. }
+            | Self::ProcStop { run_id, .. }
+            | Self::LogsRead { run_id, .. }
+            | Self::Health { run_id, .. }
+            | Self::PortList { run_id, .. } => Some(run_id),
+        }
+    }
+
     pub fn session(&self) -> Option<&str> {
         match self {
             Self::Ping { .. } => None,
@@ -248,7 +270,7 @@ impl GpuLease {
             } else {
                 "none".into()
             },
-            note: "GPU lease is a stub until M7 images".into(),
+            note: "GPU leases are not implemented".into(),
         }
     }
 }
@@ -308,7 +330,11 @@ fn default_idle_ttl_secs() -> u64 {
 
 impl SessionInfo {
     pub fn idle_deadline(&self) -> DateTime<Utc> {
-        self.last_used_at + chrono::TimeDelta::seconds(self.idle_ttl_secs as i64)
+        i64::try_from(self.idle_ttl_secs)
+            .ok()
+            .and_then(chrono::TimeDelta::try_seconds)
+            .and_then(|d| self.last_used_at.checked_add_signed(d))
+            .unwrap_or(self.last_used_at)
     }
 }
 

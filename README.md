@@ -1,62 +1,23 @@
-# testbed
+# Testbed
 
-Desktop testbed: Rust gateway + nodes over **iroh**, Streamable HTTP **MCP**, throwaway containers.
+**Retired experiment.** This Rust workspace demonstrates one local MCP gateway running commands in disposable containers on a single node. Use a disposable Linux VM with trusted inputs. Keep the gateway private and never forward its port.
 
-M1–M4 MVP. Design: [`docs/MCP-PLUGIN-DESIGN.md`](docs/MCP-PLUGIN-DESIGN.md) (primary) and [`docs/DESIGN.md`](docs/DESIGN.md) (§8–§9 iroh). Harmonics is **not** modified (identity/framing patterns copied). Remaining deltas: [`docs/GAPS.md`](docs/GAPS.md).
+## Try the command line
 
-## Crates
+Install stable Rust with rustup and configure rootless Podman with working resource limits. From the repository root, in a fresh shell with no existing Testbed state or credential overrides, run
 
-| Crate | Role |
-| --- | --- |
-| `tb-proto` | ALPN `tb-node/1`, length-prefixed JSON frames, RPC types, persisted iroh keys |
-| `tb-node` | Accept iroh, start throwaway Podman/Docker containers, exec/fs/proc/logs, reaper |
-| `tb-gateway` | Loopback MCP (`rmcp` Streamable HTTP), 24h bearer, sessions, pin + dial the node |
-| `tb-cli` | `tb node`, `tb gateway`, `tb echo-hi` |
-
-Also: `images/`, `deploy/` (stubs), `docs/`.
-
-## M1 proof
-
-CI (GitHub Actions, Docker):
-
-```bash
-cargo test --workspace
-cargo run -p tb-cli -- echo-hi --image alpine:3.20
+```sh
+podman pull docker.io/library/alpine:3.20
+TB_RUNTIME=podman TB_REQUIRE_CONTAINERS=1 cargo run --locked -p tb-cli -- echo-hi --image alpine:3.20
 ```
 
-Local Podman:
+Expect `hi`. This starts a temporary node and gateway, uses iroh RPC directly and removes the run during node shutdown. It skips the MCP HTTP layer. The [local guide](docs/LOCAL.md) covers Docker, two processes, verification and cleanup.
 
-```bash
-export TB_RUNTIME=podman
-podman pull alpine:3.20
-cargo run -p tb-cli -- echo-hi --image alpine:3.20
-# => hi
-```
+## What survived
 
-See [docs/LOCAL.md](docs/LOCAL.md).
+- `tb-cli` provides `tb node`, `tb gateway` and `tb echo-hi`. The standalone binaries share the first two commands' options and startup code.
+- `tb-gateway` serves Streamable HTTP MCP on loopback. It checks the bearer and session policy, then connects to the node.
+- `tb-node` owns container execution, run ownership checks, image policy and expiry. The mock engine simulates selected responses without isolation.
+- `tb-proto` defines the [wire protocol](docs/PROTOCOL.md). Framing and identity follow harmonics.
 
-## MCP tools (`tb_`*)
-
-`tb_info` and `tb_session_open` take no session. **Every other tool requires `session`.**
-
-Session: `tb_info`, `tb_session_open`, `tb_session_status`, `tb_session_close`, `tb_session_await_approval` (refuses by default), `tb_nodes_list` (localhost + remote stub), `tb_cleanup`.  
-Runs: `tb_run_create`, `tb_run_status`, `tb_run_list`, `tb_run_extend`, `tb_run_teardown`.  
-In-run: `tb_exec`, `tb_fs_read` / `tb_fs_write` / `tb_fs_list`, `tb_proc_start` / `tb_proc_list` / `tb_proc_stop`, `tb_logs_read`, `tb_health`, `tb_port_list`, `tb_artifact_ingest` (git-on-create / url stub), `tb_test_run` (exec `cmd` or stub).
-
-Errors are `{code,message,request_id}` with HTTP `X-Request-Id`. MCP writes fail-closed without a valid 24h bearer. Kill file → **503**. TTL reaper on sessions and runs.
-
-Remote pool is a stub in `tb_info`. GPU lease is a stub ([docs/GPU.md](docs/GPU.md)).
-
-## Isolation
-
-Rootless Podman preferred (`TB_RUNTIME=podman`; Docker OK in CI). No Docker socket in jobs. No host mounts.
-
-Defaults (enforced): **read-only rootfs**, tmpfs `/work` (1g, writable) + `/tmp` + `/run`, **network none**, pids 256, memory 512m, 1 CPU, runtime-volume disk refuse at 85% or <512 MiB free, image allow-list (`alpine:3.20` unless `TB_ALLOWED_IMAGES` is set). Egress requires a granted `net:egress` or `net:full` scope — sessions only get scopes the policy granted (`run` is auto-granted; approvals refuse by default).
-
-## Docs
-
-- [docs/ROADMAP.md](docs/ROADMAP.md)
-- [docs/PROTOCOL.md](docs/PROTOCOL.md)
-- [docs/LOCAL.md](docs/LOCAL.md)
-- [docs/GPU.md](docs/GPU.md)
-- [deploy/README.md](deploy/README.md) — systemd / pairing / relay stubs; **not deployed**
+Read the [design](docs/DESIGN.md), [tool map](docs/MCP-PLUGIN-DESIGN.md) and [limitations](docs/GAPS.md) before experimenting. The [deployment examples](deploy/README.md) are historical stubs.

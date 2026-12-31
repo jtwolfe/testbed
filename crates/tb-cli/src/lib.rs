@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{bail, Result};
 
@@ -15,23 +14,31 @@ pub async fn echo_hi(state_dir: Option<PathBuf>, image: String) -> Result<String
         std::fs::create_dir_all(&d)?;
         d
     } else {
-        tmp = std::env::temp_dir().join(format!(
-            "tb-echo-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&tmp)?;
-        tmp.clone()
+        tmp = tempfile::tempdir()?;
+        tmp.path().to_owned()
     };
 
     let mut ncfg = NodeConfig::in_dir(&dir);
-    ncfg.reaper_interval = Duration::from_secs(30);
+    if let Some(path) = std::env::var_os("TB_KILL_FILE") {
+        ncfg.kill_file = path.into();
+    }
     let node = Node::start(ncfg).await?;
-    let gw = Gateway::start(GatewayConfig::in_dir(&dir)).await?;
+    if node.state.engine == tb_node::runtime::Engine::Mock {
+        eprintln!("Mock runtime only. No container was started.");
+    }
+    let result = run_echo(&dir, image).await;
+    node.shutdown().await?;
+    result
+}
 
+async fn run_echo(dir: &std::path::Path, image: String) -> Result<String> {
+    let gw = Gateway::start(GatewayConfig::in_dir(dir)).await?;
+    let result = execute(&gw, image).await;
+    gw.shutdown().await;
+    result
+}
+
+async fn execute(gw: &Gateway, image: String) -> Result<String> {
     let session = gw
         .sessions
         .open(SessionOpen {
@@ -65,13 +72,14 @@ pub async fn echo_hi(state_dir: Option<PathBuf>, image: String) -> Result<String
         .rpc(&NodeRequest::Exec {
             request_id: "echo-hi-exec".into(),
             session: session.session.clone(),
-            run_id: run_id.clone(),
+            run_id,
             argv: vec!["echo".into(), "hi".into()],
             cwd: None,
             timeout_ms: Some(15_000),
         })
         .await?;
     let stdout = match exec {
+        NodeResponse::Ok { payload, .. } if payload["exit_code"] != 0 => bail!("echo failed"),
         NodeResponse::Ok { payload, .. } => payload
             .get("stdout")
             .and_then(|v| v.as_str())
@@ -79,17 +87,7 @@ pub async fn echo_hi(state_dir: Option<PathBuf>, image: String) -> Result<String
             .to_string(),
         NodeResponse::Err(e) => bail!("{e}"),
     };
-    let _ = gw
-        .client
-        .rpc(&NodeRequest::RunTeardown {
-            request_id: "echo-hi-down".into(),
-            session: session.session,
-            run_id,
-        })
-        .await;
-    gw.shutdown().await;
-    node.shutdown().await?;
-
+    // Node shutdown removes all runs, including after an RPC error.
     let trimmed = stdout.trim().to_string();
     if trimmed != "hi" {
         bail!("expected stdout 'hi', got {stdout:?}");

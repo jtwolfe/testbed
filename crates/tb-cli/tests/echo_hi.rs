@@ -3,10 +3,7 @@
 
 #[tokio::test]
 async fn echo_hi_via_localhost_iroh() {
-    if tb_node::runtime::detect_engine().is_err() {
-        if std::env::var("TB_REQUIRE_CONTAINERS").ok().as_deref() == Some("1") {
-            panic!("TB_REQUIRE_CONTAINERS=1 but no podman/docker");
-        }
+    if tb_node::runtime::require_real_runtime().is_none() {
         eprintln!("skipping echo_hi: no container runtime");
         return;
     }

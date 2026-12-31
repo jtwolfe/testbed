@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::info;
 
 use tb_proto::policy::{IsolationLimits, NetworkMode};
 use tb_proto::{ArtifactStatus, ExecResult, ProcInfo, RunSpec};
@@ -41,10 +41,12 @@ impl Engine {
 }
 
 pub fn detect_engine() -> Result<Engine> {
+    let require = std::env::var("TB_REQUIRE_CONTAINERS").as_deref() == Ok("1");
     if let Ok(v) = std::env::var("TB_RUNTIME") {
         return match v.as_str() {
             "podman" => Ok(Engine::Podman),
             "docker" => Ok(Engine::Docker),
+            "mock" if require => bail!("real container runtime required"),
             "mock" => Ok(Engine::Mock),
             other => bail!("unknown TB_RUNTIME={other}"),
         };
@@ -55,7 +57,7 @@ pub fn detect_engine() -> Result<Engine> {
     if which::which("docker").is_ok() {
         return Ok(Engine::Docker);
     }
-    if std::env::var("TB_ALLOW_MOCK").ok().as_deref() == Some("1") {
+    if !require && std::env::var("TB_ALLOW_MOCK").ok().as_deref() == Some("1") {
         return Ok(Engine::Mock);
     }
     bail!("no container runtime (install rootless podman, or docker in CI)")
@@ -180,10 +182,7 @@ pub fn check_disk_watermark_at(limits: &IsolationLimits, path: impl AsRef<Path>)
             }
             Ok(())
         }
-        Err(e) => {
-            warn!(%e, path = %path.display(), "could not measure runtime disk; continuing");
-            Ok(())
-        }
+        Err(e) => Err(e.context("could not measure runtime disk")),
     }
 }
 
@@ -318,10 +317,11 @@ impl Runtime {
             w.containers.remove(name);
             return Ok(());
         }
-        let _ = Command::new(self.engine.bin())
+        let status = Command::new(self.engine.bin())
             .args(["rm", "-f", name])
             .status()
-            .await;
+            .await?;
+        anyhow::ensure!(status.success(), "failed to remove {name}: {status}");
         Ok(())
     }
 
@@ -381,7 +381,10 @@ impl Runtime {
         timeout: Option<Duration>,
     ) -> Result<ExecResult> {
         let mut cmd = Command::new(self.engine.bin());
-        cmd.args(cmdv).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.kill_on_drop(true)
+            .args(cmdv)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let child = cmd.spawn().context("spawn exec")?;
         let output = if let Some(t) = timeout {
             match tokio::time::timeout(t, child.wait_with_output()).await {
@@ -503,9 +506,13 @@ impl Runtime {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "/work".into());
         let dest = path.display().to_string();
-        let script = format!("mkdir -p {parent} && echo {b64} | base64 -d > {dest}");
+        let script = r#"mkdir -p "$1" && printf %s "$2" | base64 -d > "$3""#;
         let out = self
-            .exec_raw(name, &["sh", "-c", &script], Some(Duration::from_secs(30)))
+            .exec_raw(
+                name,
+                &["sh", "-c", script, "sh", &parent, &b64, &dest],
+                Some(Duration::from_secs(30)),
+            )
             .await?;
         if out.exit_code != 0 {
             bail!("fs_write: {}", out.stderr);
@@ -573,16 +580,21 @@ impl Runtime {
             c.procs.insert(proc_id.into(), info.clone());
             return Ok(info);
         }
-        let joined = shell_join(argv);
         let cwd = cwd
             .map(sanitize_path)
             .transpose()?
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "/work".into());
         let log = format!("/tmp/tb-proc-{proc_id}.log");
-        let script = format!("mkdir -p /tmp && cd {cwd} && nohup {joined} > {log} 2>&1 & echo $!");
+        let script = r#"cd "$1" || exit 1
+log=$2
+shift 2
+nohup "$@" > "$log" 2>&1 </dev/null &
+echo $!"#;
+        let mut args = vec!["sh", "-c", script, "sh", &cwd, &log];
+        args.extend(argv.iter().map(String::as_str));
         let out = self
-            .exec_raw(name, &["sh", "-c", &script], Some(Duration::from_secs(15)))
+            .exec_raw(name, &args, Some(Duration::from_secs(15)))
             .await?;
         if out.exit_code != 0 {
             bail!("proc_start: {}", out.stderr);
@@ -649,49 +661,32 @@ impl Runtime {
         url: Option<&str>,
     ) -> ArtifactStatus {
         if let Some(git) = git {
-            if self.engine == Engine::Mock {
-                return ArtifactStatus {
-                    kind: "git".into(),
-                    status: "stub".into(),
-                    detail: Some(git.into()),
-                };
-            }
-            let script = format!(
-                "apk add --no-cache git >/dev/null 2>&1 || true; git clone --depth 1 {git} /work 2>&1"
-            );
-            match self
-                .exec_raw(name, &["sh", "-c", &script], Some(Duration::from_secs(120)))
-                .await
-            {
-                Ok(o) if o.exit_code == 0 => {
-                    return ArtifactStatus {
-                        kind: "git".into(),
-                        status: "ok".into(),
-                        detail: Some(git.into()),
-                    };
+            let status = if self.engine == Engine::Mock {
+                "stub"
+            } else {
+                match self
+                    .exec_raw(
+                        name,
+                        &["git", "clone", "--depth", "1", "--", git, "/work"],
+                        Some(Duration::from_secs(120)),
+                    )
+                    .await
+                {
+                    Ok(o) if o.exit_code == 0 => "ok",
+                    _ => "failed",
                 }
-                Ok(o) => {
-                    warn!(stderr = %o.stderr, "git clone failed");
-                    return ArtifactStatus {
-                        kind: "git".into(),
-                        status: "stub".into(),
-                        detail: Some(o.stderr.chars().take(200).collect()),
-                    };
-                }
-                Err(e) => {
-                    return ArtifactStatus {
-                        kind: "git".into(),
-                        status: "stub".into(),
-                        detail: Some(e.to_string()),
-                    };
-                }
-            }
+            };
+            return ArtifactStatus {
+                kind: "git".into(),
+                status: status.into(),
+                detail: None,
+            };
         }
-        if let Some(url) = url {
+        if url.is_some() {
             return ArtifactStatus {
                 kind: "url".into(),
                 status: "stub".into(),
-                detail: Some(url.into()),
+                detail: None,
             };
         }
         ArtifactStatus {
@@ -769,21 +764,6 @@ pub fn sanitize_path(p: &str) -> Result<PathBuf> {
         bail!("path must be under /work or /tmp");
     }
     Ok(path)
-}
-
-fn shell_join(argv: &[String]) -> String {
-    argv.iter()
-        .map(|a| {
-            if a.chars().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '=' | ':')
-            }) {
-                a.clone()
-            } else {
-                format!("'{}'", a.replace('\'', r"'\''"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[cfg(test)]

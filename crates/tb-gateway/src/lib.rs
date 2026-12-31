@@ -67,6 +67,10 @@ pub struct Gateway {
 
 impl Gateway {
     pub async fn start(config: GatewayConfig) -> Result<Self> {
+        anyhow::ensure!(
+            config.bind.ip().is_loopback(),
+            "MCP requires a loopback address"
+        );
         std::fs::create_dir_all(&config.state_dir)?;
         let gw_ident = Identity::load_or_create(config.state_dir.join("gateway"))?;
         let node_ident = Identity::load_or_create(config.state_dir.join("node"))?;
@@ -77,6 +81,7 @@ impl Gateway {
             .map_err(|_| anyhow::anyhow!("node.ticket missing; start tb-node first"))?;
         let addr = tb_node::endpoint::parse_ticket(ticket.trim())?;
 
+        anyhow::ensure!(addr.id == pin, "node ticket pin mismatch");
         let endpoint = tb_node::endpoint::bind_endpoint(gw_ident.secret.clone()).await?;
         std::fs::write(
             config.state_dir.join("gateway.id"),
@@ -114,6 +119,7 @@ impl Gateway {
     }
 
     pub async fn start_http(self, bind: SocketAddr) -> Result<GatewayHandle> {
+        anyhow::ensure!(bind.ip().is_loopback(), "MCP requires a loopback address");
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let local = listener.local_addr()?;
         let ct = CancellationToken::new();
@@ -139,6 +145,7 @@ impl Gateway {
 
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
+        self.client.endpoint.close().await;
     }
 }
 
@@ -233,8 +240,7 @@ async fn gate(
         return resp;
     }
 
-    let is_write = req.method() == http::Method::POST && path.starts_with("/mcp");
-    if is_write {
+    if !is_health {
         match gw
             .bearer
             .check(req.headers().get(http::header::AUTHORIZATION))
@@ -267,4 +273,35 @@ async fn gate(
         HeaderValue::from_str(&rid).unwrap_or_else(|_| HeaderValue::from_static("-")),
     );
     resp
+}
+
+#[derive(clap::Parser, Debug)]
+#[command(name = "tb-gateway", about = "Desktop testbed MCP gateway")]
+pub struct GatewayArgs {
+    #[arg(long, env = "TB_STATE_DIR", default_value = ".tb-state")]
+    state_dir: PathBuf,
+    #[arg(long, env = "TB_BIND", default_value = "127.0.0.1:8741")]
+    bind: SocketAddr,
+    #[arg(long, env = "TB_KILL_FILE")]
+    kill_file: Option<PathBuf>,
+}
+
+impl GatewayArgs {
+    pub async fn run(self) -> Result<()> {
+        let mut cfg = GatewayConfig::in_dir(&self.state_dir);
+        cfg.bind = self.bind;
+        if let Some(k) = self.kill_file {
+            cfg.kill_file = k;
+        }
+        let gw = Gateway::start(cfg).await?;
+        info!(
+            token_file = %gw.config.state_dir.join("bearer.json").display(),
+            "24h bearer written; Authorization: Bearer <token> required on MCP requests"
+        );
+        let handle = gw.start_http(self.bind).await?;
+        info!(addr = %handle.local, "mcp at http://{}/mcp", handle.local);
+        tokio::signal::ctrl_c().await?;
+        handle.shutdown().await?;
+        Ok(())
+    }
 }

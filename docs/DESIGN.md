@@ -1,7 +1,7 @@
-# Historical architecture study
+# Local architecture
 
-The study compared local execution, desktop tooling and a purpose-built container runner. It considered a public gateway, remote workers, relay connections and explicit approval for privileged actions. These were design options. Only the local experiment was implemented.
+The retired implementation runs one gateway and one node under the same account. Both read two identities in private shared state. The node listens on IPv4 loopback and writes a ticket containing its bound address. The gateway checks the ticket identity and dials the node. Both ends check their peer. The gateway owns MCP sessions and scope decisions. The node owns ephemeral runs and rejects mismatched session IDs.
 
-The protocol uses a persistent identity, pinned peers and length-prefixed messages. A ticket describes where to connect. It does not grant access. See the protocol notes and source for the implemented boundaries.
+Earlier proposals explored public connectors, reverse dialing, relays, pairing and distributed workers. None form part of this snapshot. The two processes share trust and secrets. Protect their state as a unit.
 
-Personal infrastructure, operator instructions and deployment examples have been omitted from this historical document.
+See the [protocol](PROTOCOL.md), [tools](MCP-PLUGIN-DESIGN.md) and [limits](GAPS.md).

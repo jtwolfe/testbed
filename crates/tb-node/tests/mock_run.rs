@@ -19,6 +19,35 @@ async fn mock_create_exec_fs_teardown() {
         NodeResponse::Ok { payload, .. } => payload["run_id"].as_str().unwrap().to_string(),
         NodeResponse::Err(e) => panic!("{e:?}"),
     };
+    for req in [
+        NodeRequest::RunStatus {
+            request_id: "status".into(),
+            session: "other".into(),
+            run_id: run_id.clone(),
+        },
+        NodeRequest::RunTeardown {
+            request_id: "remove".into(),
+            session: "other".into(),
+            run_id: run_id.clone(),
+        },
+        NodeRequest::Exec {
+            request_id: "exec".into(),
+            session: "other".into(),
+            run_id: run_id.clone(),
+            argv: vec!["true".into()],
+            cwd: None,
+            timeout_ms: None,
+        },
+    ] {
+        assert!(matches!(state.handle(req).await,NodeResponse::Err(e) if e.code=="not_found"));
+    }
+    let extend = NodeRequest::RunExtend {
+        request_id: "extend".into(),
+        session: "s1".into(),
+        run_id: run_id.clone(),
+        ttl_secs: u64::MAX,
+    };
+    assert!(matches!(state.handle(extend).await,NodeResponse::Err(e) if e.code=="invalid"));
     let exec = state
         .handle(NodeRequest::Exec {
             request_id: "2".into(),

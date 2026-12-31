@@ -1,7 +1,7 @@
 //! Isolation defaults and the fail-closed policy table used by gateway + node.
 //!
 //! This is the thin in-protocol check (granted scopes only). Per-bot project
-//! tables, OAuth token-family bind, and push approvals stay later.
+//! tables, OAuth token-family bind, and push approvals are absent.
 
 use serde::{Deserialize, Serialize};
 
@@ -316,7 +316,7 @@ pub fn allowed_images_from_env() -> Vec<String> {
 }
 
 pub fn image_allowed(image: &str, allow: &[String]) -> bool {
-    if allow.is_empty() {
+    if allow.is_empty() || image.trim() != image || image.starts_with('-') || image.is_empty() {
         return false;
     }
     let n = normalize_image(image);
