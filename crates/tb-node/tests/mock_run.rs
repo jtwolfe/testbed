@@ -62,6 +62,64 @@ async fn mock_create_exec_fs_teardown() {
         }
         NodeResponse::Err(e) => panic!("{e:?}"),
     }
+    let rootfs = state
+        .handle(NodeRequest::Exec {
+            request_id: "4b".into(),
+            session: "s1".into(),
+            run_id: run_id.clone(),
+            argv: vec!["touch".into(), "/etc/tb-nope".into()],
+            cwd: None,
+            timeout_ms: None,
+        })
+        .await;
+    match rootfs {
+        NodeResponse::Ok { payload, .. } => {
+            assert_ne!(payload["exit_code"].as_i64().unwrap(), 0);
+            assert!(payload["stderr"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("read-only"));
+        }
+        NodeResponse::Err(e) => panic!("{e:?}"),
+    }
+    let net = state
+        .handle(NodeRequest::Exec {
+            request_id: "4c".into(),
+            session: "s1".into(),
+            run_id: run_id.clone(),
+            argv: vec!["wget".into(), "http://1.1.1.1/".into()],
+            cwd: None,
+            timeout_ms: None,
+        })
+        .await;
+    match net {
+        NodeResponse::Ok { payload, .. } => {
+            assert_ne!(payload["exit_code"].as_i64().unwrap(), 0);
+        }
+        NodeResponse::Err(e) => panic!("{e:?}"),
+    }
+    let cleaned = state
+        .handle(NodeRequest::Cleanup {
+            request_id: "4d".into(),
+            session: "s1".into(),
+        })
+        .await;
+    match cleaned {
+        NodeResponse::Ok { payload, .. } => {
+            assert_eq!(payload["runs_removed"].as_u64().unwrap(), 1);
+        }
+        NodeResponse::Err(e) => panic!("{e:?}"),
+    }
+    let gone = state
+        .handle(NodeRequest::RunStatus {
+            request_id: "4e".into(),
+            session: "s1".into(),
+            run_id: run_id.clone(),
+        })
+        .await;
+    assert!(matches!(gone, NodeResponse::Err(_)));
+
     std::fs::write(dir.path().join("KILL"), "1").unwrap();
     let blocked = state
         .handle(NodeRequest::RunList {

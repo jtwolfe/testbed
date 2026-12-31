@@ -11,12 +11,14 @@ use uuid::Uuid;
 
 use crate::runtime::{Engine, Runtime};
 use tb_proto::error::{ErrorBody, ErrorCode};
+use tb_proto::policy::{image_allowed, IsolationConfig};
 use tb_proto::{ExecResult, GpuLease, NodeRequest, NodeResponse, ProcInfo, RunInfo, RunSpec};
 
 pub struct NodeState {
     pub engine: Engine,
     runtime: Runtime,
     kill_file: PathBuf,
+    pub isolation: IsolationConfig,
     runs: Mutex<HashMap<String, LiveRun>>,
 }
 
@@ -27,10 +29,19 @@ struct LiveRun {
 
 impl NodeState {
     pub fn new(engine: Engine, kill_file: PathBuf) -> Self {
+        Self::with_isolation(engine, kill_file, IsolationConfig::from_env())
+    }
+
+    pub fn with_isolation(engine: Engine, kill_file: PathBuf, isolation: IsolationConfig) -> Self {
+        let data_dir = kill_file
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
         Self {
             engine,
-            runtime: Runtime::new(engine),
+            runtime: Runtime::with_data_dir(engine, data_dir),
             kill_file,
+            isolation,
             runs: Mutex::new(HashMap::new()),
         }
     }
@@ -139,6 +150,7 @@ impl NodeState {
                 self.teardown(&run_id).await;
                 Ok(json!({ "run_id": run_id, "state": "torn_down" }))
             }
+            NodeRequest::Cleanup { session, .. } => self.cleanup_session(&session).await,
             NodeRequest::Exec {
                 run_id,
                 argv,
@@ -178,10 +190,23 @@ impl NodeState {
         session: &str,
         spec: RunSpec,
     ) -> Result<serde_json::Value, ErrorBody> {
+        if !image_allowed(&spec.image, &self.isolation.allowed_images) {
+            return Err(ErrorBody::new(
+                ErrorCode::FORBIDDEN,
+                format!(
+                    "image '{}' is not on the allow-list (fail-closed)",
+                    spec.image
+                ),
+                rid,
+            ));
+        }
+        if let Err(e) = self.runtime.check_disk_watermark(&self.isolation.limits) {
+            return Err(ErrorBody::new(ErrorCode::RESOURCE, e.to_string(), rid));
+        }
         let run_id = format!("r{}", Uuid::new_v4().simple());
         let container = format!("tb-{run_id}");
         self.runtime
-            .create_container(&container, &spec.image)
+            .create_container(&container, &spec, &self.isolation.limits)
             .await
             .map_err(|e| ErrorBody::new(ErrorCode::RUNTIME, e.to_string(), rid))?;
         let artifact = self
@@ -204,6 +229,7 @@ impl NodeState {
             expires_at: now + ttl,
             gpu_lease: GpuLease::stub(spec.gpu),
             artifact,
+            network: spec.network,
         };
         let payload = serde_json::to_value(&info)
             .map_err(|e| ErrorBody::new(ErrorCode::INTERNAL, e.to_string(), rid))?;
@@ -421,6 +447,27 @@ impl NodeState {
             .await
             .map_err(|e| ErrorBody::new(ErrorCode::RUNTIME, e.to_string(), rid))?;
         Ok(json!({ "ports": ports }))
+    }
+
+    async fn cleanup_session(&self, session: &str) -> Result<serde_json::Value, ErrorBody> {
+        let ids: Vec<String> = self
+            .runs
+            .lock()
+            .await
+            .values()
+            .filter(|r| r.info.session == session)
+            .map(|r| r.info.run_id.clone())
+            .collect();
+        let n = ids.len() as u32;
+        for id in ids {
+            self.teardown(&id).await;
+        }
+        Ok(json!({
+            "runs_removed": n,
+            "leases_released": 0,
+            "bytes_freed": 0,
+            "note": "GPU leases are still stubs; byte accounting is not implemented",
+        }))
     }
 
     async fn container_of(&self, rid: &str, run_id: &str) -> Result<String, ErrorBody> {

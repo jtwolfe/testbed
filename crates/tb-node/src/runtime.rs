@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -9,7 +9,8 @@ use base64::Engine as _;
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use tb_proto::{ArtifactStatus, ExecResult, ProcInfo};
+use tb_proto::policy::{IsolationLimits, NetworkMode};
+use tb_proto::{ArtifactStatus, ExecResult, ProcInfo, RunSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
@@ -60,8 +61,135 @@ pub fn detect_engine() -> Result<Engine> {
     bail!("no container runtime (install rootless podman, or docker in CI)")
 }
 
+/// Real Podman/Docker, or `None` to skip. Panics when `TB_REQUIRE_CONTAINERS=1`.
+pub fn require_real_runtime() -> Option<Engine> {
+    match detect_engine() {
+        Ok(engine) if engine != Engine::Mock && which::which(engine.bin()).is_ok() => Some(engine),
+        _ => {
+            if std::env::var("TB_REQUIRE_CONTAINERS").ok().as_deref() == Some("1") {
+                panic!("TB_REQUIRE_CONTAINERS=1 but no podman/docker runtime is available");
+            }
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DfStats {
+    pub used_pct: u8,
+    pub available_kib: u64,
+}
+
+/// Disk used percent + available KiB via POSIX `df -P` on a specific path.
+pub fn disk_stats(path: impl AsRef<Path>) -> Result<DfStats> {
+    let out = std::process::Command::new("df")
+        .args(["-P"])
+        .arg(path.as_ref())
+        .output()
+        .context("df -P")?;
+    if !out.status.success() {
+        bail!(
+            "df -P failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    parse_df_stats(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_df_stats(stdout: &str) -> Result<DfStats> {
+    let line = stdout
+        .lines()
+        .filter(|l| !l.to_ascii_lowercase().contains("filesystem"))
+        .find(|l| !l.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("df produced no data rows"))?;
+    let mut cols = line.split_whitespace();
+    let _fs = cols
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("df row missing filesystem: {line}"))?;
+    let _blocks = cols
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("df row missing blocks: {line}"))?;
+    let _used = cols
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("df row missing used: {line}"))?;
+    let avail = cols
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("df row missing Available column: {line}"))?;
+    let cap = cols
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("df row missing Capacity column: {line}"))?;
+    let available_kib = avail
+        .parse::<u64>()
+        .with_context(|| format!("parse df available {avail:?}"))?;
+    let used_pct = cap
+        .trim()
+        .trim_end_matches('%')
+        .parse::<u8>()
+        .with_context(|| format!("parse df capacity {cap:?}"))?;
+    Ok(DfStats {
+        used_pct,
+        available_kib,
+    })
+}
+
+pub fn parse_df_pcent(stdout: &str) -> Result<u8> {
+    Ok(parse_df_stats(stdout)?.used_pct)
+}
+
+/// Docker/Podman graph root (where container layers and volumes live).
+pub fn container_graph_root(engine: Engine) -> Option<PathBuf> {
+    let (bin, args): (&str, &[&str]) = match engine {
+        Engine::Docker => ("docker", &["info", "--format", "{{.DockerRootDir}}"]),
+        Engine::Podman => ("podman", &["info", "--format", "{{.Store.GraphRoot}}"]),
+        Engine::Mock => return None,
+    };
+    let out = std::process::Command::new(bin).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if p.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(p))
+}
+
+/// Volume to watermark: `TB_DISK_WATERMARK_PATH`, else the runtime graph root,
+/// else `fallback` (typically the node state/data dir). Never assume `/`.
+pub fn disk_watermark_path(engine: Engine, fallback: impl AsRef<Path>) -> PathBuf {
+    if let Ok(p) = std::env::var("TB_DISK_WATERMARK_PATH") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    container_graph_root(engine).unwrap_or_else(|| fallback.as_ref().to_path_buf())
+}
+
+pub fn check_disk_watermark_at(limits: &IsolationLimits, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    match disk_stats(path) {
+        Ok(stats) => {
+            let available_bytes = stats.available_kib.saturating_mul(1024);
+            if let Some(msg) = limits.disk_refuse_reason(
+                stats.used_pct,
+                available_bytes,
+                &path.display().to_string(),
+            ) {
+                bail!("{msg}");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            warn!(%e, path = %path.display(), "could not measure runtime disk; continuing");
+            Ok(())
+        }
+    }
+}
+
 pub struct Runtime {
     pub engine: Engine,
+    data_dir: PathBuf,
     mock: Mutex<MockWorld>,
 }
 
@@ -74,17 +202,36 @@ struct MockContainer {
     files: HashMap<PathBuf, Vec<u8>>,
     running: bool,
     procs: HashMap<String, ProcInfo>,
+    network: NetworkMode,
 }
 
 impl Runtime {
     pub fn new(engine: Engine) -> Self {
+        Self::with_data_dir(engine, PathBuf::from("."))
+    }
+
+    pub fn with_data_dir(engine: Engine, data_dir: PathBuf) -> Self {
         Self {
             engine,
+            data_dir,
             mock: Mutex::new(MockWorld::default()),
         }
     }
 
-    pub async fn create_container(&self, name: &str, image: &str) -> Result<()> {
+    pub fn check_disk_watermark(&self, limits: &IsolationLimits) -> Result<()> {
+        if self.engine == Engine::Mock {
+            return Ok(());
+        }
+        let path = disk_watermark_path(self.engine, &self.data_dir);
+        check_disk_watermark_at(limits, path)
+    }
+
+    pub async fn create_container(
+        &self,
+        name: &str,
+        spec: &RunSpec,
+        limits: &IsolationLimits,
+    ) -> Result<()> {
         if self.engine == Engine::Mock {
             let mut w = self.mock.lock().unwrap();
             w.containers.insert(
@@ -93,51 +240,75 @@ impl Runtime {
                     files: HashMap::from([(PathBuf::from("/work/.keep"), b"".to_vec())]),
                     running: true,
                     procs: HashMap::new(),
+                    network: spec.network,
                 },
             );
             return Ok(());
         }
-        // No host mounts. No docker.sock. Throwaway, labeled, memory-capped.
-        let status = Command::new(self.engine.bin())
-            .args([
-                "run",
-                "-d",
-                "--name",
-                name,
-                "--label",
-                "tb.managed=1",
-                "--label",
-                "tb=1",
-                "--cap-drop",
-                "ALL",
-                "--security-opt",
-                "no-new-privileges",
-                "--pids-limit",
-                "256",
-                "--memory",
-                "512m",
-                "--cpus",
-                "1",
-                image,
-                "sleep",
-                "infinity",
-            ])
+        self.check_disk_watermark(limits)?;
+        // No host mounts. No docker.sock. Read-only rootfs + tmpfs /work.
+        let tmp_mnt = format!("/tmp:rw,noexec,nosuid,size={}", limits.tmp_tmpfs);
+        let run_mnt = format!("/run:rw,nosuid,size={}", limits.run_tmpfs);
+        let work_mnt = format!("/work:rw,exec,nosuid,size={}", limits.work_tmpfs);
+        let pids = limits.pids.to_string();
+        let mut args = vec![
+            "run".into(),
+            "-d".into(),
+            "--name".into(),
+            name.into(),
+            "--label".into(),
+            "tb.managed=1".into(),
+            "--label".into(),
+            "tb=1".into(),
+            "--read-only".into(),
+            "--tmpfs".into(),
+            tmp_mnt,
+            "--tmpfs".into(),
+            run_mnt,
+            "--tmpfs".into(),
+            work_mnt,
+            "-w".into(),
+            "/work".into(),
+            "--cap-drop".into(),
+            "ALL".into(),
+            "--security-opt".into(),
+            "no-new-privileges".into(),
+            "--pids-limit".into(),
+            pids,
+            "--memory".into(),
+            limits.memory.clone(),
+            "--cpus".into(),
+            limits.cpus.clone(),
+        ];
+        if spec.network == NetworkMode::None {
+            args.push("--network".into());
+            args.push("none".into());
+        }
+        args.push(spec.image.clone());
+        args.push("sleep".into());
+        args.push("infinity".into());
+        let output = Command::new(self.engine.bin())
+            .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .status()
+            .output()
             .await
             .with_context(|| format!("spawn {} run", self.engine))?;
-        if !status.success() {
-            bail!("{} run {name} failed: {status}", self.engine);
+        if !output.status.success() {
+            bail!(
+                "{} run {name} failed: {} {}",
+                self.engine,
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
-        let _ = self
-            .exec_raw(
-                name,
-                &["mkdir", "-p", "/work"],
-                Some(Duration::from_secs(15)),
-            )
-            .await;
-        info!(%name, %image, engine = %self.engine, "container created");
+        info!(
+            %name,
+            image = %spec.image,
+            network = %spec.network,
+            engine = %self.engine,
+            "container created"
+        );
         Ok(())
     }
 
@@ -233,6 +404,20 @@ impl Runtime {
             .containers
             .get_mut(name)
             .ok_or_else(|| anyhow::anyhow!("no container {name}"))?;
+        if mock_is_network_probe(argv) && c.network == NetworkMode::None {
+            return Ok(ExecResult {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Network unreachable\n".into(),
+            });
+        }
+        if mock_is_rootfs_write(argv) {
+            return Ok(ExecResult {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Read-only file system\n".into(),
+            });
+        }
         if argv.first().map(String::as_str) == Some("echo") {
             let mut s = argv.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
             s.push('\n');
@@ -532,6 +717,42 @@ impl Runtime {
     }
 }
 
+fn mock_is_network_probe(argv: &[String]) -> bool {
+    match argv.first().map(String::as_str) {
+        Some("wget" | "nc" | "curl" | "ping") => true,
+        Some("sh") if argv.get(1).map(String::as_str) == Some("-c") => argv
+            .get(2)
+            .is_some_and(|s| s.contains("wget") || s.contains("nc ") || s.contains("curl")),
+        _ => false,
+    }
+}
+
+fn mock_is_rootfs_write(argv: &[String]) -> bool {
+    if argv.first().map(String::as_str) == Some("touch") {
+        return argv.get(1).is_some_and(|p| !writable_sandbox_path(p));
+    }
+    if argv.first().map(String::as_str) == Some("sh")
+        && argv.get(1).map(String::as_str) == Some("-c")
+    {
+        if let Some(script) = argv.get(2) {
+            for token in script.split_whitespace() {
+                let path = token.trim_start_matches('>');
+                if (token.contains('>') || token.starts_with('/'))
+                    && path.starts_with('/')
+                    && !writable_sandbox_path(path)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn writable_sandbox_path(p: &str) -> bool {
+    p == "/work" || p.starts_with("/work/") || p == "/tmp" || p.starts_with("/tmp/")
+}
+
 pub fn sanitize_path(p: &str) -> Result<PathBuf> {
     if p.is_empty() {
         return Ok(PathBuf::from("/work"));
@@ -575,5 +796,28 @@ mod tests {
         assert!(sanitize_path("../../etc").is_err());
         assert!(sanitize_path("/etc/passwd").is_err());
         assert!(sanitize_path("ok.txt").unwrap().starts_with("/work"));
+    }
+
+    #[test]
+    fn parses_df_capacity() {
+        let out = "Filesystem     1024-blocks     Used Available Capacity Mounted on\n\
+                   /dev/sda1         1000000   850000    150000      85% /\n";
+        assert_eq!(parse_df_pcent(out).unwrap(), 85);
+        let s = parse_df_stats(out).unwrap();
+        assert_eq!(s.used_pct, 85);
+        assert_eq!(s.available_kib, 150_000);
+    }
+
+    #[test]
+    fn watermark_path_uses_fallback_when_no_runtime() {
+        if std::env::var("TB_DISK_WATERMARK_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_some()
+        {
+            return;
+        }
+        let p = disk_watermark_path(Engine::Mock, Path::new("/tmp/tb-state"));
+        assert_eq!(p, PathBuf::from("/tmp/tb-state"));
     }
 }
