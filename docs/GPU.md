@@ -1,3 +1,3 @@
-# Historical GPU proposal
+# GPU status
 
-GPU scheduling and hardware access were proposals only. The local implementation does not provision devices. Hardware inventory and driver-specific setup notes have been omitted.
+There is no GPU access, scheduler or device passthrough. The gateway cannot approve GPU scope. Inventory and lease fields are placeholders.

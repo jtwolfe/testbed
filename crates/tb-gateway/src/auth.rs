@@ -1,4 +1,4 @@
-//! Temporary 24h bearer (M3 shortcut). Fail-closed: missing/expired token rejects writes.
+//! Temporary 24h bearer (M3 shortcut). Fail-closed: missing/expired token rejects MCP requests.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq;
 
 const TTL_SECS: u64 = 24 * 60 * 60;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Bearer {
     pub token: String,
     pub issued_at: u64,
@@ -29,20 +29,37 @@ impl Bearer {
                 token: raw,
                 issued_at,
             };
-            std::fs::write(&path, serde_json::to_vec_pretty(&b)?)?;
+            b.save(&path)?;
             return Ok(b);
         }
         if path.exists() {
-            let b: Self = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let file = std::fs::File::open(path)?;
+            restrict(&file)?;
+            let b: Self = serde_json::from_reader(file)?;
             return Ok(b);
         }
-        let token = random_token();
+        let token = random_token()?;
         let b = Self {
             token,
             issued_at: now_secs(),
         };
-        std::fs::write(&path, serde_json::to_vec_pretty(&b)?)?;
+        b.save(&path)?;
         Ok(b)
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        restrict(&file)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        Ok(())
     }
 
     pub fn expired(&self) -> bool {
@@ -78,16 +95,19 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn random_token() -> String {
-    let mut buf = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut buf);
-    } else {
-        let n = now_secs();
-        buf[..8].copy_from_slice(&n.to_le_bytes());
+fn restrict(_file: &std::fs::File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        _file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    hex::encode(buf)
+    Ok(())
+}
+
+fn random_token() -> Result<String> {
+    let mut buf = [0; 32];
+    getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("bearer entropy unavailable: {e}"))?;
+    Ok(hex::encode(buf))
 }
 
 #[cfg(test)]

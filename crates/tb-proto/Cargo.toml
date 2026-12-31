@@ -9,9 +9,11 @@ description = "Testbed framing, identity, and gateway↔node RPC types"
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
-hex.workspace = true
+getrandom.workspace = true
 iroh.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
 uuid.workspace = true

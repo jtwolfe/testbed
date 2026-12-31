@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::{TimeDelta, Utc};
 use serde_json::json;
 use tokio::sync::{watch, Mutex};
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::runtime::{Engine, Runtime};
@@ -71,8 +71,7 @@ impl NodeState {
 
     async fn reap_once(&self) -> anyhow::Result<()> {
         if self.killed() {
-            self.teardown_all().await;
-            return Ok(());
+            return self.teardown_all().await;
         }
         let now = Utc::now();
         let expired: Vec<String> = {
@@ -82,35 +81,33 @@ impl NodeState {
                 .map(|r| r.info.run_id.clone())
                 .collect()
         };
-        for id in expired {
-            info!(run_id = %id, "reaping expired run");
-            self.teardown(&id).await;
+        self.remove_runs(expired).await
+    }
+
+    pub async fn teardown_all(&self) -> anyhow::Result<()> {
+        let ids = self.runs.lock().await.keys().cloned().collect();
+        self.remove_runs(ids).await
+    }
+
+    async fn remove_runs(&self, ids: Vec<String>) -> anyhow::Result<()> {
+        let mut result = Ok(());
+        for id in ids {
+            if let Err(e) = self.teardown(&id).await {
+                warn!(%e, %id, "container removal failed");
+                result = Err(e);
+            }
+        }
+        result
+    }
+
+    async fn teardown(&self, run_id: &str) -> anyhow::Result<()> {
+        // Keep the record until removal succeeds so cleanup can retry.
+        let mut runs = self.runs.lock().await;
+        if let Some(run) = runs.get(run_id) {
+            self.runtime.remove_container(&run.info.container).await?;
+            runs.remove(run_id);
         }
         Ok(())
-    }
-
-    pub async fn teardown_all(&self) {
-        let ids: Vec<String> = self.runs.lock().await.keys().cloned().collect();
-        for id in ids {
-            self.teardown(&id).await;
-        }
-    }
-
-    async fn teardown(&self, run_id: &str) {
-        let container = {
-            let mut runs = self.runs.lock().await;
-            if let Some(mut r) = runs.remove(run_id) {
-                r.info.state = "torn_down".into();
-                Some(r.info.container)
-            } else {
-                None
-            }
-        };
-        if let Some(c) = container {
-            if let Err(e) = self.runtime.remove_container(&c).await {
-                warn!(%e, %c, "remove container");
-            }
-        }
     }
 
     pub async fn handle(&self, req: NodeRequest) -> NodeResponse {
@@ -121,6 +118,27 @@ impl NodeState {
                 "kill file present; node refusing work",
                 rid,
             ));
+        }
+        if let Some(id) = req.run_id() {
+            let runs = self.runs.lock().await;
+            let Some(run) = runs
+                .get(id)
+                .filter(|r| Some(r.info.session.as_str()) == req.session())
+            else {
+                return NodeResponse::err(ErrorBody::new(
+                    ErrorCode::NOT_FOUND,
+                    "run not found",
+                    rid,
+                ));
+            };
+            if run.info.expires_at <= Utc::now()
+                && !matches!(
+                    req,
+                    NodeRequest::RunTeardown { .. } | NodeRequest::RunStatus { .. }
+                )
+            {
+                return NodeResponse::err(ErrorBody::new(ErrorCode::EXPIRED, "run expired", rid));
+            }
         }
         match self.dispatch(req).await {
             Ok(v) => NodeResponse::ok(rid, v),
@@ -147,10 +165,12 @@ impl NodeState {
                 run_id, ttl_secs, ..
             } => self.run_extend(&rid, &run_id, ttl_secs).await,
             NodeRequest::RunTeardown { run_id, .. } => {
-                self.teardown(&run_id).await;
+                self.teardown(&run_id)
+                    .await
+                    .map_err(|e| ErrorBody::new(ErrorCode::RUNTIME, e.to_string(), &rid))?;
                 Ok(json!({ "run_id": run_id, "state": "torn_down" }))
             }
-            NodeRequest::Cleanup { session, .. } => self.cleanup_session(&session).await,
+            NodeRequest::Cleanup { session, .. } => self.cleanup_session(&session, &rid).await,
             NodeRequest::Exec {
                 run_id,
                 argv,
@@ -190,6 +210,7 @@ impl NodeState {
         session: &str,
         spec: RunSpec,
     ) -> Result<serde_json::Value, ErrorBody> {
+        let expires_at = deadline(Utc::now(), spec.ttl_secs, rid)?;
         if !image_allowed(&spec.image, &self.isolation.allowed_images) {
             return Err(ErrorBody::new(
                 ErrorCode::FORBIDDEN,
@@ -218,7 +239,7 @@ impl NodeState {
             )
             .await;
         let now = Utc::now();
-        let ttl = TimeDelta::seconds(spec.ttl_secs as i64);
+
         let info = RunInfo {
             run_id: run_id.clone(),
             session: session.into(),
@@ -226,7 +247,7 @@ impl NodeState {
             container,
             state: "running".into(),
             created_at: now,
-            expires_at: now + ttl,
+            expires_at,
             gpu_lease: GpuLease::stub(spec.gpu),
             artifact,
             network: spec.network,
@@ -275,7 +296,7 @@ impl NodeState {
         let live = runs
             .get_mut(run_id)
             .ok_or_else(|| ErrorBody::new(ErrorCode::NOT_FOUND, "run not found", rid))?;
-        live.info.expires_at += TimeDelta::seconds(ttl_secs as i64);
+        live.info.expires_at = deadline(live.info.expires_at, ttl_secs, rid)?;
         serde_json::to_value(&live.info)
             .map_err(|e| ErrorBody::new(ErrorCode::INTERNAL, e.to_string(), rid))
     }
@@ -449,7 +470,11 @@ impl NodeState {
         Ok(json!({ "ports": ports }))
     }
 
-    async fn cleanup_session(&self, session: &str) -> Result<serde_json::Value, ErrorBody> {
+    async fn cleanup_session(
+        &self,
+        session: &str,
+        rid: &str,
+    ) -> Result<serde_json::Value, ErrorBody> {
         let ids: Vec<String> = self
             .runs
             .lock()
@@ -459,9 +484,9 @@ impl NodeState {
             .map(|r| r.info.run_id.clone())
             .collect();
         let n = ids.len() as u32;
-        for id in ids {
-            self.teardown(&id).await;
-        }
+        self.remove_runs(ids)
+            .await
+            .map_err(|e| ErrorBody::new(ErrorCode::RUNTIME, e.to_string(), rid))?;
         Ok(json!({
             "runs_removed": n,
             "leases_released": 0,
@@ -480,4 +505,16 @@ impl NodeState {
         }
         Ok(live.info.container.clone())
     }
+}
+
+fn deadline(
+    start: chrono::DateTime<Utc>,
+    seconds: u64,
+    rid: &str,
+) -> Result<chrono::DateTime<Utc>, ErrorBody> {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(TimeDelta::try_seconds)
+        .and_then(|d| start.checked_add_signed(d))
+        .ok_or_else(|| ErrorBody::new(ErrorCode::INVALID, "TTL out of range", rid))
 }

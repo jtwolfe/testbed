@@ -236,16 +236,17 @@ impl TestbedMcp {
         Self::ok_json(json!({
             "request_id": rid,
             "name": "testbed",
-            "milestones": ["M1", "M2", "M3", "M4"],
+            "status": "retired experiment",
             "alpn": "tb-node/1",
             "bind": "loopback",
             "killed": self.gw.config.kill_file.exists(),
             "nodes": [
-                {"id": self.gw.node_id, "kind": "localhost-iroh", "status": "up"},
-                {"id": "remote-pool", "kind": "pool", "status": "stub", "note": "M5+"}
+                {"id": self.gw.node_id, "kind": "localhost-iroh", "status": "configured"},
+                {"id": "remote-pool", "kind": "pool", "status": "stub", "note": "not implemented"}
             ],
             "auth": {"kind": "bearer-24h", "expired": self.gw.bearer.expired()},
             "isolation": {
+                "source": "Gateway settings only. Node configuration and enforcement may differ.",
                 "read_only_rootfs": true,
                 "writable": ["/work", "/tmp", "/run"],
                 "network_default": "none",
@@ -256,7 +257,7 @@ impl TestbedMcp {
                 "tmp_tmpfs": limits.tmp_tmpfs,
                 "disk_watermark_pct": limits.disk_watermark_pct,
                 "disk_min_free_mb": limits.disk_min_free_bytes / (1024 * 1024),
-                "disk_watermark_path": "TB_DISK_WATERMARK_PATH or container graph root or state dir",
+                "disk_watermark_path": "TB_DISK_WATERMARK_PATH or container graph root or kill file parent",
                 "allowed_images": allowed_images_from_env(),
             },
             "session_ttl_secs": self.gw.config.session_ttl.as_secs(),
@@ -272,7 +273,9 @@ impl TestbedMcp {
         Parameters(args): Parameters<SessionOpenArgs>,
     ) -> Result<CallToolResult, McpError> {
         let rid = Self::rid();
-        let ttl_secs = args.ttl_secs.or_else(|| args.ttl_minutes.map(|m| m * 60));
+        let ttl_secs = args
+            .ttl_secs
+            .or_else(|| args.ttl_minutes.map(|m| m.saturating_mul(60)));
         let info = self
             .gw
             .sessions
@@ -329,35 +332,28 @@ impl TestbedMcp {
         Parameters(args): Parameters<SessionCloseArgs>,
     ) -> Result<CallToolResult, McpError> {
         let rid = Self::rid();
-        let mut runs_removed = 0u32;
-        if args.teardown_runs.unwrap_or(true) {
-            if let Ok(NodeResponse::Ok { payload, .. }) = self
+        if let Err(e) = self.require_session(&args.session, &rid).await {
+            return Self::err(e);
+        }
+        let runs_removed = if args.teardown_runs.unwrap_or(true) {
+            match self
                 .gw
                 .client
-                .rpc(&NodeRequest::RunList {
-                    request_id: format!("{rid}-list"),
+                .rpc(&NodeRequest::Cleanup {
+                    request_id: rid.clone(),
                     session: args.session.clone(),
                 })
                 .await
             {
-                if let Some(runs) = payload.get("runs").and_then(|v| v.as_array()) {
-                    for run in runs {
-                        if let Some(id) = run.get("run_id").and_then(|v| v.as_str()) {
-                            let _ = self
-                                .gw
-                                .client
-                                .rpc(&NodeRequest::RunTeardown {
-                                    request_id: format!("{rid}-td-{id}"),
-                                    session: args.session.clone(),
-                                    run_id: id.to_string(),
-                                })
-                                .await;
-                            runs_removed += 1;
-                        }
-                    }
+                Ok(NodeResponse::Ok { payload, .. }) => {
+                    payload["runs_removed"].as_u64().unwrap_or_default()
                 }
+                Ok(NodeResponse::Err(e)) => return Self::err(e),
+                Err(e) => return Self::err(ErrorBody::new("unavailable", e.to_string(), rid)),
             }
-        }
+        } else {
+            0
+        };
         match self.gw.sessions.close(&args.session, &rid).await {
             Ok(info) => {
                 self.gw.audit.record(
@@ -396,7 +392,8 @@ impl TestbedMcp {
                     "node_id": self.gw.node_id,
                     "label": "localhost",
                     "endpoint_id_short": self.gw.node_id.chars().take(8).collect::<String>(),
-                    "online": true,
+                    "online": null,
+                    "status": "configured",
                     "os": std::env::consts::OS,
                     "cpus": None::<u32>,
                     "mem_gb": None::<u32>,
@@ -406,7 +403,7 @@ impl TestbedMcp {
                         "vram_gb": null,
                         "rocm_status": "unknown",
                         "vulkan": false,
-                        "note": "GPU inventory is a stub until M7"
+                        "note": "GPU inventory is a stub"
                     },
                     "tiers": ["container"],
                     "load": null,
@@ -418,7 +415,7 @@ impl TestbedMcp {
                     "label": "remote-pool",
                     "online": false,
                     "status": "stub",
-                    "note": "M5+ remote pool / desk pairing",
+                    "note": "Remote pairing is not implemented",
                     "tiers": [],
                     "labels": ["stub"]
                 }
@@ -748,9 +745,7 @@ impl TestbedMcp {
         .await
     }
 
-    #[tool(
-        description = "Run a test framework in a run (thin: exec cmd if given; JUnit collect is a stub)"
-    )]
+    #[tool(description = "Execute cmd and summarize its exit status. Without cmd this is a stub.")]
     async fn tb_test_run(
         &self,
         Parameters(args): Parameters<TestRunArgs>,
@@ -776,7 +771,7 @@ impl TestbedMcp {
                 "duration_ms": 0,
                 "failures": [],
                 "report_artifact_id": null,
-                "note": "pass cmd (argv) to exec tests; JUnit glob/collect and tb_report_pr are stubs until later",
+                "note": "pass cmd (argv) to exec tests; JUnit glob/collect and tb_report_pr are unavailable",
             }));
         };
         match self
@@ -817,7 +812,7 @@ impl TestbedMcp {
         }
     }
 
-    #[tool(description = "Ingest git/url artifacts into /work (git attempted; url is a stub)")]
+    #[tool(description = "Compatibility stub only. No artifacts are transferred.")]
     async fn tb_artifact_ingest(
         &self,
         Parameters(args): Parameters<RunCreateArgs>,
@@ -831,8 +826,6 @@ impl TestbedMcp {
             "request_id": rid,
             "status": "stub",
             "note": "pass work_git on tb_run_create to clone into /work",
-            "work_git": args.work_git,
-            "work_url": args.work_url,
         }))
     }
 }
@@ -851,7 +844,7 @@ impl ServerHandler for TestbedMcp {
                 website_url: None,
             },
             instructions: Some(
-                "Desktop testbed MCP. Call tb_info, then tb_session_open. Every other tool requires session. Runs are isolated (read-only rootfs, network none, image allow-list). Approvals refuse by default. Local node over iroh ALPN tb-node/1. Remote pool is a stub."
+                "Desktop testbed MCP. Call tb_info, then tb_session_open. Every other tool requires session. Use trusted workloads in a disposable VM. The mock engine provides no isolation. Approvals refuse by default. Local node over iroh ALPN tb-node/1. Remote pool is a stub."
                     .into(),
             ),
         }

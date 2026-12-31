@@ -70,13 +70,20 @@ impl SessionStore {
 
     pub async fn open(&self, args: SessionOpen) -> SessionInfo {
         let now = Utc::now();
-        let ttl = args.ttl_secs.unwrap_or(self.ttl.as_secs());
+        let ttl = args
+            .ttl_secs
+            .unwrap_or(self.ttl.as_secs())
+            .min(self.ttl.as_secs());
         let bot = args.bot_name.clone().or_else(|| args.label.clone());
         let verdict = evaluate_requested_scopes(&args.requested_scopes);
         let info = SessionInfo {
             session: format!("s{}", Uuid::new_v4().simple()),
             created_at: now,
-            expires_at: now + TimeDelta::seconds(ttl as i64),
+            expires_at: i64::try_from(ttl)
+                .ok()
+                .and_then(TimeDelta::try_seconds)
+                .and_then(|d| now.checked_add_signed(d))
+                .unwrap_or(now),
             state: "open".into(),
             label: args.label.or_else(|| bot.clone()),
             bot_name: bot,

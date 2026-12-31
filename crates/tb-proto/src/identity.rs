@@ -38,11 +38,11 @@ impl Identity {
         Ok(Self { secret, path })
     }
 
-    pub fn generate_ephemeral() -> Self {
-        Self {
-            secret: random_secret(),
+    pub fn generate_ephemeral() -> Result<Self> {
+        Ok(Self {
+            secret: random_secret()?,
             path: PathBuf::from("/dev/null"),
-        }
+        })
     }
 
     pub fn endpoint_id(&self) -> iroh::EndpointId {
@@ -61,7 +61,7 @@ fn read_secret(path: &Path) -> Result<SecretKey> {
 }
 
 fn create_secret(path: &Path) -> Result<SecretKey> {
-    let secret = random_secret();
+    let secret = random_secret()?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -77,30 +77,11 @@ fn create_secret(path: &Path) -> Result<SecretKey> {
     Ok(secret)
 }
 
-fn random_secret() -> SecretKey {
-    SecretKey::from_bytes(&random_32())
-}
-
-fn random_32() -> [u8; 32] {
-    let mut buf = [0u8; 32];
-    #[cfg(unix)]
-    {
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut buf).is_ok() {
-                return buf;
-            }
-        }
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(1);
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = ((nanos >> ((i % 16) * 8)) as u8)
-            .wrapping_add(i as u8)
-            .wrapping_mul(17);
-    }
-    buf
+fn random_secret() -> Result<SecretKey> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("identity entropy unavailable: {e}"))?;
+    Ok(SecretKey::from_bytes(&bytes))
 }
 
 #[cfg(test)]

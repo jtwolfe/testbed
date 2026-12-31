@@ -4,3 +4,9 @@
 *.swp
 .idea/
 .vscode/
+bearer.json
+secret.key
+node.ticket
+node.id
+gateway.id
+audit.jsonl
